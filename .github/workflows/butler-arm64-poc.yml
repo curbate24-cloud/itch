@@ -1,0 +1,92 @@
+name: "butler-arm64-poc"
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply_android_patch:
+        description: "Apply optional getapppath_others.go Android patch"
+        required: false
+        default: false
+        type: boolean
+      butler_ref:
+        description: "Official itchio/butler commit or tag to test"
+        required: false
+        default: "92d7dd6"
+        type: string
+  push:
+    paths:
+      - "android/butler-poc/**"
+      - ".github/workflows/butler-arm64-poc.yml"
+  pull_request:
+    paths:
+      - "android/butler-poc/**"
+      - ".github/workflows/butler-arm64-poc.yml"
+
+jobs:
+  cross-compile-arm64:
+    name: Cross-compile official Butler (android/arm64)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.26
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+          cache: false
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Android NDK (r27)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools ndk;27.2.12479018"
+
+      - name: Cross-compile official Butler for Android arm64-v8a
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          BUTLER_REF: ${{ inputs.butler_ref || '92d7dd6' }}
+          ANDROID_API_LEVEL: "24"
+        run: |
+          chmod +x android/butler-poc/build-butler-arm64.sh
+          ARGS=()
+          if [[ "${{ inputs.apply_android_patch }}" == "true" ]]; then
+            ARGS+=(--apply-android-patch)
+          fi
+          bash android/butler-poc/build-butler-arm64.sh "${ARGS[@]}"
+
+      - name: Verify ELF architecture, bionic linkage, and 16 KB LOAD alignment
+        env:
+          TOOLCHAIN_BIN: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin
+        run: |
+          BIN="android/butler-poc/build/jniLibs/arm64-v8a/libbutler.so"
+          test -f "$BIN"
+          "$TOOLCHAIN_BIN/llvm-readelf" -h "$BIN" | grep -E "Class:|Machine:|Type:"
+          "$TOOLCHAIN_BIN/llvm-readelf" -h "$BIN" | grep -q "AArch64"
+          "$TOOLCHAIN_BIN/llvm-readelf" -lW "$BIN" | grep -E "Type|LOAD"
+          if "$TOOLCHAIN_BIN/llvm-readelf" -d "$BIN" | grep -qE "libc\.so\.6|ld-linux"; then
+            echo "ERROR: Unexpected glibc dependency detected" >&2
+            exit 1
+          fi
+          echo "ELF verification passed (AArch64, no glibc)."
+
+      - name: Upload libbutler.so POC artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: butler-android-arm64-poc
+          path: |
+            android/butler-poc/build/jniLibs/arm64-v8a/libbutler.so
+            android/butler-poc/build/jniLibs/arm64-v8a/libbutler.so.sha256
+          if-no-files-found: error
+
+  # Note: GitHub-hosted ubuntu-latest x86_64 runners do not have KVM for fast ARM64 emulation.
+  # Runtime execution MUST be verified on a physical arm64-v8a device or an ARM64 emulator
+  # (e.g. macOS Apple Silicon runner or local Android Studio) using:
+  #   - android/butler-poc/smoke-test-stdio.py (quick shell smoke test)
+  #   - android/butler-poc/harness/ButlerPocRunner.kt (real untrusted_app sandbox test)

@@ -10,6 +10,7 @@ interface PlatformDataMap {
   windows: PlatformData;
   linux: PlatformData;
   osx: PlatformData;
+  android: PlatformData;
   [key: string]: PlatformData;
 }
 
@@ -17,6 +18,7 @@ const data: PlatformDataMap = {
   windows: { icon: "windows8", platform: "windows", emoji: "🏁" },
   linux: { icon: "tux", platform: "linux", emoji: "🐧" },
   osx: { icon: "apple", platform: "osx", emoji: "🍎" },
+  android: { icon: "android", platform: "android", emoji: "🤖" },
 };
 export default data;
 

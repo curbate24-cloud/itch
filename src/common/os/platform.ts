@@ -11,6 +11,8 @@ export function itchPlatform(): Platform {
       return Platform.Windows;
     case "linux":
       return Platform.Linux;
+    case "android":
+      return Platform.Android;
     default:
       return Platform.Unknown;
   }
