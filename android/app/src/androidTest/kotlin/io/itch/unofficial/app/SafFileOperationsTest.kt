@@ -233,6 +233,20 @@ class SafFileOperationsTest {
         assertNull("Non-tree document URI must be rejected", fileOps.verifyChildDocumentInTree(tree, nonTreeDoc))
         assertNull("file:// URI must be rejected", fileOps.verifyChildDocumentInTree(tree, "file:///sdcard/test.txt"))
         assertNull("Control char must be rejected", fileOps.verifyChildDocumentInTree(tree, "$validChild\n"))
+        assertNull("Extra path segments must be rejected", fileOps.verifyChildDocumentInTree(tree, "$validChild/extra"))
+        assertNull("Fragment must be rejected", fileOps.verifyChildDocumentInTree(tree, "$validChild#frag"))
+        assertNull("Dot-dot traversal in docId must be rejected", fileOps.verifyChildDocumentInTree(
+            tree,
+            "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FItchio/document/primary%3ADocuments%2FItchio%2F..%2Fsecret.txt"
+        ))
+        assertNull("Encoded control char in docId must be rejected", fileOps.verifyChildDocumentInTree(
+            tree,
+            "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FItchio/document/primary%3ADocuments%2FItchio%2Fbad%00.txt"
+        ))
+        assertNull("Backslash in docId must be rejected", fileOps.verifyChildDocumentInTree(
+            tree,
+            "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FItchio/document/primary%3ADocuments%2FItchio%5Cevil.txt"
+        ))
     }
 
     @Test
@@ -545,6 +559,23 @@ class SafFileOperationsTest {
             val afterCancel = fileOps.listFiles(treeUri)
             assertTrue(afterCancel.ok)
             assertFalse("Partial cancelled destination must be deleted", afterCancel.files.any { it.name == cancelCopyName })
+
+            // SHA-256 mismatch must delete ONLY the newly created destination file
+            val badHashCopyName = SafFileOperations.generateTempFileName(prefix = "itch-saf-8m-badhash-", extension = ".bin")
+            val badHashRes = fileOps.copyFile(
+                treeUri,
+                srcUriStr,
+                badHashCopyName,
+                mimeType = "application/octet-stream",
+                expectedSha256 = "0".repeat(64),
+            )
+            assertFalse(badHashRes.ok)
+            assertEquals(SafFileOperations.CODE_IO_ERROR, badHashRes.errorCode)
+            assertEquals(true, badHashRes.partialCleanedUp)
+            assertTrue("Source file must remain intact after SHA-256 mismatch", sourceDoc?.exists() == true)
+            val afterBadHash = fileOps.listFiles(treeUri)
+            assertTrue(afterBadHash.ok)
+            assertFalse("Mismatched destination must be deleted", afterBadHash.files.any { it.name == badHashCopyName })
         } finally {
             for (uri in createdUris.toList()) {
                 fileOps.deleteFile(treeUri, uri)

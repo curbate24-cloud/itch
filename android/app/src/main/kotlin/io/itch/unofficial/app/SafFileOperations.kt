@@ -324,7 +324,13 @@ class SafFileOperations(
         val file: FileEntry? = null,
         val errorCode: String? = null,
         val errorMessage: String? = null,
-    )
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("ok", ok)
+            .put("file", file?.toJson() ?: JSONObject.NULL)
+            .put("errorCode", errorCode ?: JSONObject.NULL)
+            .put("errorMessage", errorMessage ?: JSONObject.NULL)
+    }
 
     data class WriteFileResult(
         val ok: Boolean,
@@ -333,7 +339,15 @@ class SafFileOperations(
         val sha256: String? = null,
         val errorCode: String? = null,
         val errorMessage: String? = null,
-    )
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("ok", ok)
+            .put("uri", uri)
+            .put("bytesWritten", bytesWritten)
+            .put("sha256", sha256 ?: JSONObject.NULL)
+            .put("errorCode", errorCode ?: JSONObject.NULL)
+            .put("errorMessage", errorMessage ?: JSONObject.NULL)
+    }
 
     data class ReadFileResult(
         val ok: Boolean,
@@ -343,7 +357,16 @@ class SafFileOperations(
         val sha256: String? = null,
         val errorCode: String? = null,
         val errorMessage: String? = null,
-    )
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("ok", ok)
+            .put("uri", uri)
+            .put("content", content ?: JSONObject.NULL)
+            .put("bytesRead", bytesRead)
+            .put("sha256", sha256 ?: JSONObject.NULL)
+            .put("errorCode", errorCode ?: JSONObject.NULL)
+            .put("errorMessage", errorMessage ?: JSONObject.NULL)
+    }
 
     data class CopyFileResult(
         val ok: Boolean,
@@ -355,7 +378,18 @@ class SafFileOperations(
         val partialCleanedUp: Boolean? = null,
         val errorCode: String? = null,
         val errorMessage: String? = null,
-    )
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("ok", ok)
+            .put("status", status)
+            .put("sourceUri", sourceUri)
+            .put("destination", destination?.toJson() ?: JSONObject.NULL)
+            .put("bytesCopied", bytesCopied)
+            .put("sha256", sha256 ?: JSONObject.NULL)
+            .put("partialCleanedUp", partialCleanedUp ?: JSONObject.NULL)
+            .put("errorCode", errorCode ?: JSONObject.NULL)
+            .put("errorMessage", errorMessage ?: JSONObject.NULL)
+    }
 
     data class DeleteFileResult(
         val ok: Boolean,
@@ -363,7 +397,14 @@ class SafFileOperations(
         val deleted: Boolean = false,
         val errorCode: String? = null,
         val errorMessage: String? = null,
-    )
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("ok", ok)
+            .put("uri", uri)
+            .put("deleted", deleted)
+            .put("errorCode", errorCode ?: JSONObject.NULL)
+            .put("errorMessage", errorMessage ?: JSONObject.NULL)
+    }
 
     private sealed class AuthorizedTree {
         data class Ready(
@@ -450,9 +491,14 @@ class SafFileOperations(
         val childUri = SafDirectoryManager.validateContentUriString(rawChildUri) ?: return null
         if (childUri == treeUri) return null
         if (childUri.authority != treeUri.authority) return null
+        if (childUri.fragment != null) return null
 
         return try {
             if (!DocumentsContract.isTreeUri(treeUri) || !DocumentsContract.isTreeUri(childUri)) {
+                return null
+            }
+            val segments = childUri.pathSegments
+            if (segments.size != 4 || segments[0] != "tree" || segments[2] != "document") {
                 return null
             }
             val treeId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -462,6 +508,15 @@ class SafFileOperations(
             }
             val childDocId = DocumentsContract.getDocumentId(childUri)
             if (childDocId.isNullOrBlank() || childDocId == treeId) {
+                return null
+            }
+            if (childDocId.any { it.code < 0x20 || it.code == 0x7F }) {
+                return null
+            }
+            if (childDocId.contains('\\')) {
+                return null
+            }
+            if (childDocId.split('/').any { it == "." || it == ".." }) {
                 return null
             }
             childUri
@@ -642,36 +697,42 @@ class SafFileOperations(
                     errorMessage = "Document provider failed to create file."
                 )
 
+            val createdUri = created.uri
+            if (verifyChildDocumentInTree(auth.uri, createdUri.toString()) == null) {
+                // Never call delete() on a URI outside the authorized SAF tree.
+                Log.w(TAG, "createFile rejected out-of-tree URI (authority=${auth.uri.authority})")
+                return CreateFileResult(
+                    ok = false,
+                    errorCode = CODE_PROVIDER_ERROR,
+                    errorMessage = "Provider returned a document URI outside the authorized SAF tree."
+                )
+            }
+
             val actualName = try {
                 created.name
             } catch (_: Exception) {
                 null
             }
             if (actualName != validName) {
-                // Provider likely auto-renamed due to a concurrent name collision;
-                // remove only the document we just created and refuse cleanly.
-                try {
-                    created.delete()
+                // Only remove the collision file if we can prove it is a brand-new,
+                // empty file strictly inside the authorized tree (never an existing
+                // non-empty user file or directory).
+                val safeToDelete = try {
+                    actualName != null && !created.isDirectory && created.length() == 0L
                 } catch (_: Exception) {
-                    // Best-effort cleanup of newly created collision file.
+                    false
+                }
+                if (safeToDelete) {
+                    try {
+                        created.delete()
+                    } catch (_: Exception) {
+                        // Best-effort cleanup of newly created empty collision file.
+                    }
                 }
                 return CreateFileResult(
                     ok = false,
                     errorCode = CODE_FILE_EXISTS,
                     errorMessage = "Provider created a renamed file due to an existing collision; aborted."
-                )
-            }
-
-            if (verifyChildDocumentInTree(auth.uri, created.uri.toString()) == null) {
-                try {
-                    created.delete()
-                } catch (_: Exception) {
-                    // Best-effort cleanup.
-                }
-                return CreateFileResult(
-                    ok = false,
-                    errorCode = CODE_PROVIDER_ERROR,
-                    errorMessage = "Provider returned a document URI outside the authorized SAF tree."
                 )
             }
 
@@ -714,7 +775,47 @@ class SafFileOperations(
         } catch (_: Exception) {
             -1L
         }
-        if (existingLength > 0L) {
+        // Fail closed on both non-empty (> 0) and unknown (-1 / query failure) sizes.
+        if (existingLength != 0L) {
+            return WriteFileResult(
+                ok = false,
+                uri = child.uri.toString(),
+                errorCode = CODE_FILE_EXISTS,
+                errorMessage = if (existingLength > 0L) {
+                    "Refusing to overwrite non-empty existing file."
+                } else {
+                    "Refusing to write because existing file size could not be verified as empty."
+                }
+            )
+        }
+
+        // Verify via a 1-byte stream probe in case a provider reports length() == 0
+        // for a virtual or unsized document that actually contains data.
+        val isTrulyEmpty = try {
+            val probeStream = appContext.contentResolver.openInputStream(child.uri)
+                ?: return WriteFileResult(
+                    ok = false,
+                    uri = child.uri.toString(),
+                    errorCode = CODE_IO_ERROR,
+                    errorMessage = "Refusing to write: could not verify target file is empty (null InputStream)."
+                )
+            probeStream.use { it.read() == -1 }
+        } catch (ex: SecurityException) {
+            return WriteFileResult(
+                ok = false,
+                uri = child.uri.toString(),
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = ex.message ?: "Permission denied verifying target file is empty."
+            )
+        } catch (ex: Exception) {
+            return WriteFileResult(
+                ok = false,
+                uri = child.uri.toString(),
+                errorCode = CODE_IO_ERROR,
+                errorMessage = ex.message ?: "Refusing to write: could not verify target file is empty."
+            )
+        }
+        if (!isTrulyEmpty) {
             return WriteFileResult(
                 ok = false,
                 uri = child.uri.toString(),
@@ -832,6 +933,7 @@ class SafFileOperations(
         rawDestinationName: String?,
         mimeType: String = "application/octet-stream",
         bufferSize: Int = DEFAULT_COPY_BUFFER_BYTES,
+        expectedSha256: String? = null,
         isCancelled: (() -> Boolean)? = null,
     ): CopyFileResult {
         val originalSource = rawSourceFileUri?.trim().orEmpty()
@@ -871,7 +973,10 @@ class SafFileOperations(
         }
 
         val destUri = Uri.parse(created.file.uri)
-        val cleanupNewDest = {
+        val cleanupNewDest: () -> Boolean = cleanup@{
+            if (destUri == source.uri || verifyChildDocumentInTree(auth.uri, destUri.toString()) == null) {
+                return@cleanup false
+            }
             try {
                 val destDoc = DocumentFile.fromSingleUri(appContext, destUri)
                 destDoc?.delete() == true
@@ -907,7 +1012,25 @@ class SafFileOperations(
             }
 
             if (outcome.status == STATUS_OK) {
-                val refreshed = DocumentFile.fromSingleUri(appContext, destUri)?.let { toFileEntry(it) } ?: created.file
+                if (expectedSha256 != null && !expectedSha256.equals(outcome.sha256, ignoreCase = true)) {
+                    val cleaned = cleanupNewDest()
+                    Log.w(TAG, "copyFile sha256 mismatch (authority=${auth.uri.authority}, bytes=${outcome.bytesCopied}, cleaned=$cleaned)")
+                    return CopyFileResult(
+                        ok = false,
+                        status = STATUS_ERROR,
+                        sourceUri = source.uri.toString(),
+                        bytesCopied = outcome.bytesCopied,
+                        sha256 = outcome.sha256,
+                        partialCleanedUp = cleaned,
+                        errorCode = CODE_IO_ERROR,
+                        errorMessage = "Copied file SHA-256 digest did not match expected value."
+                    )
+                }
+                val refreshed = try {
+                    DocumentFile.fromSingleUri(appContext, destUri)?.let { toFileEntry(it) } ?: created.file
+                } catch (_: Exception) {
+                    created.file
+                }
                 val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
                 Log.i(TAG, "copyFile ok (authority=${auth.uri.authority}, bytes=${outcome.bytesCopied}, elapsedMs=$elapsedMs)")
                 CopyFileResult(

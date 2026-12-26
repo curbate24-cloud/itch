@@ -16,6 +16,7 @@ import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.File
 import java.nio.file.Files
 import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -33,15 +34,63 @@ import java.util.concurrent.atomic.AtomicBoolean
 @CapacitorPlugin(name = "ItchNativeBridge")
 class ItchNativeBridgePlugin : Plugin() {
 
-    private companion object {
-        const val CODE_NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
-        const val CODE_UNSUPPORTED = "UNSUPPORTED_ON_PLATFORM"
-        const val CODE_BUTLER_UNAVAILABLE = "BUTLER_UNAVAILABLE"
-        const val CODE_INVALID_URL = "INVALID_URL"
-        const val CODE_NO_HANDLER = "NO_ACTIVITY_HANDLER"
-        const val CODE_IO_ERROR = "IO_ERROR"
+    companion object {
+        private const val CODE_NOT_IMPLEMENTED = "NOT_IMPLEMENTED"
+        private const val CODE_UNSUPPORTED = "UNSUPPORTED_ON_PLATFORM"
+        private const val CODE_BUTLER_UNAVAILABLE = "BUTLER_UNAVAILABLE"
+        private const val CODE_INVALID_URL = "INVALID_URL"
+        private const val CODE_NO_HANDLER = "NO_ACTIVITY_HANDLER"
+        private const val CODE_IO_ERROR = "IO_ERROR"
+        const val CODE_OPERATION_BUSY = "OPERATION_ALREADY_ACTIVE"
+        const val CODE_INVALID_OPERATION_ID = "INVALID_OPERATION_ID"
+        const val CODE_INVALID_ARGUMENT = "INVALID_ARGUMENT"
 
-        const val MAX_URL_LENGTH = 2048
+        private const val MAX_URL_LENGTH = 2048
+        const val MAX_OPERATION_ID_LENGTH = 128
+        const val MAX_BRIDGE_READ_BYTES = 4 * 1024 * 1024
+
+        fun validateOperationId(rawId: String?): String? {
+            if (rawId == null) return null
+            if (rawId.any { it.code < 0x20 || it.code == 0x7F }) return null
+            val trimmed = rawId.trim()
+            if (trimmed.isEmpty() || trimmed.length > MAX_OPERATION_ID_LENGTH) return null
+            return trimmed
+        }
+
+        fun validateBridgeMaxReadBytes(requested: Int?): Int? {
+            val value = requested ?: SafFileOperations.DEFAULT_MAX_READ_BYTES
+            return if (value in 1..MAX_BRIDGE_READ_BYTES) value else null
+        }
+    }
+
+    /**
+     * Tracks active cancellable SAF operations (readUtf8, copyFile) by caller-
+     * supplied operationId. Non-cancellable operations (listFiles, createFile,
+     * writeUtf8, deleteFile) do not register here.
+     */
+    class SafOperationRegistry {
+        private val active = ConcurrentHashMap<String, AtomicBoolean>()
+
+        fun register(operationId: String): AtomicBoolean? {
+            val flag = AtomicBoolean(false)
+            return if (active.putIfAbsent(operationId, flag) == null) flag else null
+        }
+
+        fun cancel(operationId: String): Boolean {
+            val flag = active[operationId] ?: return false
+            flag.set(true)
+            return true
+        }
+
+        fun unregister(operationId: String, flag: AtomicBoolean) {
+            active.remove(operationId, flag)
+        }
+
+        fun cancelAll() {
+            for (flag in active.values) {
+                flag.set(true)
+            }
+        }
     }
 
     private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
@@ -56,12 +105,15 @@ class ItchNativeBridgePlugin : Plugin() {
     private var butlerListenerToken: Int? = null
     private lateinit var butlerManager: ButlerProcessManager
     private lateinit var safManager: SafDirectoryManager
+    private lateinit var safFileOps: SafFileOperations
+    private val safOperationRegistry = SafOperationRegistry()
     private val directoryPickerActive = AtomicBoolean(false)
 
     override fun load() {
         super.load()
         butlerManager = ButlerProcessManager.getInstance(context)
         safManager = SafDirectoryManager(context.applicationContext)
+        safFileOps = SafFileOperations(context.applicationContext, safManager)
         butlerListenerToken = butlerManager.addListener(object : ButlerProcessManager.EventListener {
             override fun onStateChanged(status: ButlerProcessManager.StatusSnapshot) {
                 if (destroyed) return
@@ -118,6 +170,7 @@ class ItchNativeBridgePlugin : Plugin() {
             }
         }
 
+        safOperationRegistry.cancelAll()
         executor.shutdownNow()
         super.handleOnDestroy()
     }
@@ -136,8 +189,14 @@ class ItchNativeBridgePlugin : Plugin() {
         call.reject(message, code, data)
     }
 
-    private fun runInBackground(call: PluginCall, capability: String, block: () -> Unit) {
+    private fun runInBackground(
+        call: PluginCall,
+        capability: String,
+        onRejected: (() -> Unit)? = null,
+        block: () -> Unit,
+    ) {
         if (destroyed) {
+            onRejected?.invoke()
             rejectTyped(
                 call,
                 CODE_IO_ERROR,
@@ -149,6 +208,7 @@ class ItchNativeBridgePlugin : Plugin() {
         try {
             executor.execute {
                 if (destroyed) {
+                    onRejected?.invoke()
                     return@execute
                 }
                 try {
@@ -163,6 +223,7 @@ class ItchNativeBridgePlugin : Plugin() {
                 }
             }
         } catch (_: RejectedExecutionException) {
+            onRejected?.invoke()
             rejectTyped(
                 call,
                 CODE_IO_ERROR,
@@ -213,6 +274,7 @@ class ItchNativeBridgePlugin : Plugin() {
             put("butlerdCall", "implemented")
             put("butlerLifecycle", "implemented")
             put("safDirectory", "implemented")
+            put("safFileOperations", "implemented")
             put("getPathForFile", "unsupported")
             put("getGPUFeatureStatus", "unsupported")
             put("legacyMarketPath", "unsupported")
@@ -561,6 +623,210 @@ class ItchNativeBridgePlugin : Plugin() {
             val release = safManager.releaseDirectoryPermission(rawUri)
             call.resolve(JSObject.fromJSONObject(release.toJson()))
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 3F.1: NATIVE SAF FILE OPERATIONS (delegating to SafFileOperations)
+    // -------------------------------------------------------------------------
+
+    @PluginMethod
+    fun listFiles(call: PluginCall) {
+        val treeUri = call.getString("treeUri")
+        runInBackground(call, "saf.listFiles") {
+            val result = safFileOps.listFiles(treeUri)
+            call.resolve(JSObject.fromJSONObject(result.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun createFile(call: PluginCall) {
+        val treeUri = call.getString("treeUri")
+        val name = call.getString("name")
+        val mimeType = call.getString("mimeType")?.trim()?.takeIf { it.isNotEmpty() } ?: "text/plain"
+        runInBackground(call, "saf.createFile") {
+            val result = safFileOps.createFile(treeUri, name, mimeType)
+            call.resolve(JSObject.fromJSONObject(result.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun writeUtf8(call: PluginCall) {
+        val treeUri = call.getString("treeUri")
+        val fileUri = call.getString("fileUri")
+        val content = call.getString("content")
+        if (content == null) {
+            val result = SafFileOperations.WriteFileResult(
+                ok = false,
+                uri = fileUri?.trim().orEmpty(),
+                errorCode = CODE_INVALID_ARGUMENT,
+                errorMessage = "Missing required UTF-8 string argument 'content'."
+            )
+            call.resolve(JSObject.fromJSONObject(result.toJson()))
+            return
+        }
+        runInBackground(call, "saf.writeUtf8") {
+            val result = safFileOps.writeUtf8(treeUri, fileUri, content)
+            call.resolve(JSObject.fromJSONObject(result.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun readUtf8(call: PluginCall) {
+        val treeUri = call.getString("treeUri")
+        val fileUri = call.getString("fileUri")
+        val maxBytes = validateBridgeMaxReadBytes(call.getInt("maxBytes"))
+        if (maxBytes == null) {
+            val result = SafFileOperations.ReadFileResult(
+                ok = false,
+                uri = fileUri?.trim().orEmpty(),
+                errorCode = CODE_INVALID_ARGUMENT,
+                errorMessage = "maxBytes must be between 1 and $MAX_BRIDGE_READ_BYTES."
+            )
+            call.resolve(JSObject.fromJSONObject(result.toJson()))
+            return
+        }
+
+        val rawOpId = call.getString("operationId")
+        val operationId = if (rawOpId != null) {
+            validateOperationId(rawOpId) ?: run {
+                val result = SafFileOperations.ReadFileResult(
+                    ok = false,
+                    uri = fileUri?.trim().orEmpty(),
+                    errorCode = CODE_INVALID_OPERATION_ID,
+                    errorMessage = "Invalid operationId: must be non-empty, <= $MAX_OPERATION_ID_LENGTH chars, with no control characters."
+                )
+                call.resolve(JSObject.fromJSONObject(result.toJson()))
+                return
+            }
+        } else {
+            null
+        }
+
+        val cancelFlag = if (operationId != null) {
+            safOperationRegistry.register(operationId) ?: run {
+                val result = SafFileOperations.ReadFileResult(
+                    ok = false,
+                    uri = fileUri?.trim().orEmpty(),
+                    errorCode = CODE_OPERATION_BUSY,
+                    errorMessage = "A SAF operation with this operationId is already active."
+                )
+                call.resolve(JSObject.fromJSONObject(result.toJson()))
+                return
+            }
+        } else {
+            null
+        }
+
+        val unregisterIfNeeded: () -> Unit = {
+            if (operationId != null && cancelFlag != null) {
+                safOperationRegistry.unregister(operationId, cancelFlag)
+            }
+        }
+        runInBackground(call, "saf.readUtf8", onRejected = unregisterIfNeeded) {
+            try {
+                val result = safFileOps.readUtf8(
+                    rawTreeUri = treeUri,
+                    rawFileUri = fileUri,
+                    maxBytes = maxBytes,
+                    isCancelled = { destroyed || cancelFlag?.get() == true },
+                )
+                call.resolve(JSObject.fromJSONObject(result.toJson()))
+            } finally {
+                unregisterIfNeeded()
+            }
+        }
+    }
+
+    @PluginMethod
+    fun copyFile(call: PluginCall) {
+        val treeUri = call.getString("treeUri")
+        val sourceFileUri = call.getString("sourceFileUri")
+        val destinationName = call.getString("destinationName")
+        val mimeType = call.getString("mimeType")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "application/octet-stream"
+        val bufferSize = call.getInt("bufferSize") ?: SafFileOperations.DEFAULT_COPY_BUFFER_BYTES
+        val expectedSha256 = call.getString("expectedSha256")?.trim()?.takeIf { it.isNotEmpty() }
+
+        val rawOpId = call.getString("operationId")
+        val operationId = if (rawOpId != null) {
+            validateOperationId(rawOpId) ?: run {
+                val result = SafFileOperations.CopyFileResult(
+                    ok = false,
+                    status = SafFileOperations.STATUS_ERROR,
+                    sourceUri = sourceFileUri?.trim().orEmpty(),
+                    errorCode = CODE_INVALID_OPERATION_ID,
+                    errorMessage = "Invalid operationId: must be non-empty, <= $MAX_OPERATION_ID_LENGTH chars, with no control characters."
+                )
+                call.resolve(JSObject.fromJSONObject(result.toJson()))
+                return
+            }
+        } else {
+            null
+        }
+
+        val cancelFlag = if (operationId != null) {
+            safOperationRegistry.register(operationId) ?: run {
+                val result = SafFileOperations.CopyFileResult(
+                    ok = false,
+                    status = SafFileOperations.STATUS_ERROR,
+                    sourceUri = sourceFileUri?.trim().orEmpty(),
+                    errorCode = CODE_OPERATION_BUSY,
+                    errorMessage = "A SAF operation with this operationId is already active."
+                )
+                call.resolve(JSObject.fromJSONObject(result.toJson()))
+                return
+            }
+        } else {
+            null
+        }
+
+        val unregisterIfNeeded: () -> Unit = {
+            if (operationId != null && cancelFlag != null) {
+                safOperationRegistry.unregister(operationId, cancelFlag)
+            }
+        }
+        runInBackground(call, "saf.copyFile", onRejected = unregisterIfNeeded) {
+            try {
+                val result = safFileOps.copyFile(
+                    rawTreeUri = treeUri,
+                    rawSourceFileUri = sourceFileUri,
+                    rawDestinationName = destinationName,
+                    mimeType = mimeType,
+                    bufferSize = bufferSize,
+                    expectedSha256 = expectedSha256,
+                    isCancelled = { destroyed || cancelFlag?.get() == true },
+                )
+                call.resolve(JSObject.fromJSONObject(result.toJson()))
+            } finally {
+                unregisterIfNeeded()
+            }
+        }
+    }
+
+    @PluginMethod
+    fun deleteFile(call: PluginCall) {
+        val treeUri = call.getString("treeUri")
+        val fileUri = call.getString("fileUri")
+        runInBackground(call, "saf.deleteFile") {
+            val result = safFileOps.deleteFile(treeUri, fileUri)
+            call.resolve(JSObject.fromJSONObject(result.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun cancelSafOperation(call: PluginCall) {
+        val operationId = validateOperationId(call.getString("operationId"))
+        if (operationId == null) {
+            rejectTyped(
+                call,
+                CODE_INVALID_OPERATION_ID,
+                "saf.cancelOperation",
+                "Missing or invalid operationId for cancelSafOperation."
+            )
+            return
+        }
+        val cancelled = safOperationRegistry.cancel(operationId)
+        call.resolve(JSObject().put("cancelled", cancelled).put("operationId", operationId))
     }
 
     @PluginMethod
