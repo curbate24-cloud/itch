@@ -112,7 +112,7 @@ for (const rel of requiredAssets) {
   }
 }
 
-// 5. Verify production bundle strips the dev-only ?scene=hub flag
+// 5. Verify production bundle strips dev-only ?scene=hub flag and __safTest handle
 const isProdCheck = process.argv.includes("--prod");
 if (isProdCheck) {
   if (
@@ -120,6 +120,9 @@ if (isProdCheck) {
     bundle.includes('get("scene") === "hub"')
   ) {
     fail("Production bundle still contains dev-only ?scene=hub switch");
+  }
+  if (bundle.includes("__safTest")) {
+    fail("Production bundle still contains debug-only window.__safTest handle");
   }
 }
 
@@ -130,6 +133,6 @@ if (process.exitCode && process.exitCode !== 0) {
 const bundleSizeKb = (bundle.length / 1024).toFixed(1);
 console.log(
   `PASS: dist/web/web.bundle.js (${bundleSizeKb} KB, ${inputs.length} input modules) — zero Electron imports, zero Node built-ins, zero unresolved runtime externals, all static assets present${
-    isProdCheck ? ", dev ?scene=hub flag stripped" : ""
+    isProdCheck ? ", dev ?scene=hub flag and __safTest handle stripped" : ""
   }.`
 );

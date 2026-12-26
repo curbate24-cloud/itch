@@ -102,12 +102,13 @@
     "dev": "node develop-web.mjs",
     "dev:web": "node develop-web.mjs",
     "compile:web": "cross-env NODE_ENV=production node build-web.mjs",
+    "compile:web:android-debug": "cross-env NODE_ENV=production node build-web.mjs --android-debug",
     "check:web": "node scripts/check-web-bundle.mjs",
     "ts-check:web": "tsc -p tsconfig.web.json",
     "android:sync": "bun run compile:web && bun run check:web -- --prod && bunx cap sync android",
     "android:open": "bunx cap open android",
     "android:doctor": "bunx cap doctor android",
-    "android:apk:debug": "bun run android:sync && node scripts/build-android-debug.mjs"
+    "android:apk:debug": "bun run compile:web:android-debug && bun run check:web && bunx cap sync android && node scripts/build-android-debug.mjs"
   },
   "lint-staged": {
     "*.{ts,tsx}": [

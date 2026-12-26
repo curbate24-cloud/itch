@@ -77,50 +77,55 @@ const webOverridesPlugin = {
   },
 };
 
-export const webConfig = {
-  tsconfig: "tsconfig.web.json",
-  entryPoints: {
-    web: "src/web/index.tsx",
-  },
-  bundle: true,
-  platform: "browser",
-  target: ["es2021", "chrome110"],
-  outdir: "dist/web",
-  outExtension: { ".js": ".bundle.js" },
-  format: "iife",
-  globalName: "ITCH_WEB",
-  sourcemap: true,
-  minify: isProduction,
-  metafile: true,
-  plugins: [webOverridesPlugin],
-  alias: {
-    common: path.resolve(__dirname, "src/common"),
-    renderer: path.resolve(__dirname, "src/renderer"),
-    static: path.resolve(__dirname, "src/static"),
-    web: webDir,
-  },
-  loader: {
-    ".png": "file",
-    ".svg": "file",
-    ".woff": "file",
-    ".woff2": "file",
-    ".ttf": "file",
-    ".css": "css",
-  },
-  assetNames: "assets/[name]-[hash]",
-  define: {
-    "process.env.NODE_ENV": JSON.stringify(
-      isProduction ? "production" : "development"
-    ),
-    "process.env.OFFLINE_MODE": JSON.stringify("0"),
-    "process.env.WHEN_IN_ROME": JSON.stringify(""),
-    "process.env.ITCH_INTEGRATION_TESTS": JSON.stringify(""),
-    "process.env.ITCH_ENABLE_PROFILING": JSON.stringify("0"),
-    "process.env.ELECTRON_IS_DEV": JSON.stringify(isProduction ? "0" : "1"),
-    "__APP_VERSION__": JSON.stringify(pkg.version),
-    global: "window",
-  },
-};
+export function createWebConfig({ androidDebug = false } = {}) {
+  return {
+    tsconfig: "tsconfig.web.json",
+    entryPoints: {
+      web: "src/web/index.tsx",
+    },
+    bundle: true,
+    platform: "browser",
+    target: ["es2021", "chrome110"],
+    outdir: "dist/web",
+    outExtension: { ".js": ".bundle.js" },
+    format: "iife",
+    globalName: "ITCH_WEB",
+    sourcemap: true,
+    minify: isProduction,
+    metafile: true,
+    plugins: [webOverridesPlugin],
+    alias: {
+      common: path.resolve(__dirname, "src/common"),
+      renderer: path.resolve(__dirname, "src/renderer"),
+      static: path.resolve(__dirname, "src/static"),
+      web: webDir,
+    },
+    loader: {
+      ".png": "file",
+      ".svg": "file",
+      ".woff": "file",
+      ".woff2": "file",
+      ".ttf": "file",
+      ".css": "css",
+    },
+    assetNames: "assets/[name]-[hash]",
+    define: {
+      "process.env.NODE_ENV": JSON.stringify(
+        isProduction ? "production" : "development"
+      ),
+      "process.env.OFFLINE_MODE": JSON.stringify("0"),
+      "process.env.WHEN_IN_ROME": JSON.stringify(""),
+      "process.env.ITCH_INTEGRATION_TESTS": JSON.stringify(""),
+      "process.env.ITCH_ENABLE_PROFILING": JSON.stringify("0"),
+      "process.env.ELECTRON_IS_DEV": JSON.stringify(isProduction ? "0" : "1"),
+      "__APP_VERSION__": JSON.stringify(pkg.version),
+      "__ANDROID_DEBUG_SAF__": JSON.stringify(Boolean(androidDebug)),
+      global: "window",
+    },
+  };
+}
+
+export const webConfig = createWebConfig();
 
 export const webModuleOverrides = Object.fromEntries(
   Array.from(moduleOverrides.entries()).map(([k, v]) => [

@@ -50,8 +50,11 @@ jobs:
       - name: Type-check standalone web renderer
         run: bun run ts-check:web
 
-      - name: Build web renderer, audit bundle, and sync Capacitor Android
-        run: bun run android:sync
+      - name: Build web renderer (Android debug), audit bundle, and sync Capacitor Android
+        run: |
+          bun run compile:web:android-debug
+          bun run check:web
+          bunx cap sync android
 
       - name: Validate Capacitor Android setup
         run: bun run android:doctor

@@ -37,14 +37,8 @@ import { androidBridge, isAndroidNative } from "web/native-bridge";
 import { configureNativeShell, hideNativeSplash } from "web/native-shell";
 import { saf } from "web/bridge";
 
-// TEMPORARY (Phase 3F.2 verification): expose the real exported `saf` bridge
-// only in non-production builds for WebView DevTools testing. Compiled out
-// completely when `NODE_ENV === "production"`. Remove after Phase 3F.2 sign-off.
-if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
-  (window as unknown as { __safTest?: typeof saf }).__safTest = saf;
-}
-
 declare const __APP_VERSION__: string;
+declare const __ANDROID_DEBUG_SAF__: boolean;
 
 let appRoot: Root | null = null;
 
@@ -71,6 +65,20 @@ window.addEventListener("beforeunload", () => {
 });
 
 async function start() {
+  // TEMPORARY (Phase 3F.2 verification): expose the real exported `saf` bridge
+  // only in Android debug APK builds (`--android-debug`). Completely compiled
+  // out when `__ANDROID_DEBUG_SAF__` is false (all production/release builds).
+  // Attached inside `start()` after `web/bridge` and `web/native-bridge` have
+  // finished initializing. Remove after Phase 3F.2 sign-off.
+  if (
+    typeof __ANDROID_DEBUG_SAF__ === "boolean" &&
+    __ANDROID_DEBUG_SAF__ &&
+    isAndroidNative() &&
+    typeof window !== "undefined"
+  ) {
+    (window as unknown as { __safTest?: typeof saf }).__safTest = saf;
+  }
+
   await configureNativeShell();
 
   const extWindow = window as unknown as ExtendedWindow;

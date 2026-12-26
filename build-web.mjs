@@ -1,7 +1,7 @@
 import * as esbuild from "esbuild";
 import fs from "fs";
 import path from "path";
-import { webConfig } from "./esbuild.web.mjs";
+import { createWebConfig } from "./esbuild.web.mjs";
 
 const outdir = "dist/web";
 
@@ -21,13 +21,16 @@ export function copyWebStaticAssets() {
 }
 
 async function build() {
+  const androidDebug = process.argv.includes("--android-debug");
   fs.rmSync(outdir, { recursive: true, force: true });
   fs.mkdirSync(path.join(outdir, "static"), { recursive: true });
 
   console.log(
-    `Building standalone web renderer (${process.env.NODE_ENV || "development"})...`
+    `Building standalone web renderer (${process.env.NODE_ENV || "development"}${
+      androidDebug ? ", android-debug SAF test handle enabled" : ""
+    })...`
   );
-  const result = await esbuild.build(webConfig);
+  const result = await esbuild.build(createWebConfig({ androidDebug }));
   if (result.metafile) {
     fs.writeFileSync(
       path.join(outdir, "metafile.json"),
