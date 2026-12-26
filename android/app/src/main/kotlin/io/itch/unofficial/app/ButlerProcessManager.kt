@@ -472,20 +472,19 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
     }
 
     fun stop(): StatusSnapshot {
-        val target: ManagedProcess?
-        synchronized(lifecycleLock) {
-            target = current
-            if (target == null) {
+        val target: ManagedProcess = synchronized(lifecycleLock) {
+            val existing = current ?: run {
                 state = State.STOPPED
                 emitStateChanged()
                 return status()
             }
             state = State.STOPPING
-            target.stopRequested = true
+            existing.stopRequested = true
             emitStateChanged()
+            existing
         }
 
-        if (target != null && target.isProcessAlive()) {
+        if (target.isProcessAlive()) {
             try {
                 callInternal(
                     managed = target,
