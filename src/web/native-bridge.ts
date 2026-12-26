@@ -4,7 +4,11 @@ import {
   registerPlugin,
 } from "@capacitor/core";
 import type { PathKind, SysinfoReport } from "common/ipc-types";
-import { deserializeNativeError } from "web/errors";
+import {
+  deserializeNativeError,
+  NativeBridgeError,
+  type NativeBridgeErrorCode,
+} from "./errors";
 
 export type NativeCapabilityStatus = "implemented" | "deferred" | "unsupported";
 
@@ -69,6 +73,70 @@ export interface ButlerRpcResponse<T = unknown> {
   result: T;
 }
 
+export type SafSelectionStatus =
+  | "selected"
+  | "cancelled"
+  | "permission_denied"
+  | "provider_error";
+
+export type SafValidationStatus =
+  | "valid"
+  | "invalid_uri"
+  | "permission_missing"
+  | "permission_revoked"
+  | "missing_document"
+  | "not_a_directory"
+  | "provider_error";
+
+export interface SafDirectoryInfo {
+  uri: string;
+  displayName: string | null;
+  authority: string;
+  hasPersistedRead: boolean;
+  hasPersistedWrite: boolean;
+  persistedAtMs: number;
+  exists: boolean;
+  isDirectory: boolean;
+  canRead: boolean;
+  canWrite: boolean;
+  accessible: boolean;
+  status: SafValidationStatus;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
+export interface SafSelectDirectoryResult {
+  status: SafSelectionStatus;
+  directory: SafDirectoryInfo | null;
+  code: string | null;
+  message: string | null;
+}
+
+export interface SafValidationResult {
+  valid: boolean;
+  status: SafValidationStatus;
+  uri: string;
+  displayName: string | null;
+  authority: string | null;
+  hasPersistedRead: boolean;
+  hasPersistedWrite: boolean;
+  persistedAtMs: number | null;
+  exists: boolean;
+  isDirectory: boolean;
+  canRead: boolean;
+  canWrite: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
+export interface SafReleaseResult {
+  released: boolean;
+  uri: string;
+  hadPermission: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
 export interface NativeCapabilitiesMap {
   getPlatformInfo: NativeCapabilityStatus;
   sysinfoReport: NativeCapabilityStatus;
@@ -79,6 +147,7 @@ export interface NativeCapabilitiesMap {
   pathKind: NativeCapabilityStatus;
   butlerdCall: NativeCapabilityStatus;
   butlerLifecycle: NativeCapabilityStatus;
+  safDirectory: NativeCapabilityStatus;
   getPathForFile: NativeCapabilityStatus;
   getGPUFeatureStatus: NativeCapabilityStatus;
   legacyMarketPath: NativeCapabilityStatus;
@@ -93,7 +162,13 @@ interface ItchNativeBridgePlugin {
     url: string;
   }): Promise<{ opened: boolean; url: string }>;
   readAppLog(): Promise<{ content: string }>;
-  showOpenDialog(): Promise<{ filePaths: string[] }>;
+  showOpenDialog(): Promise<SafSelectDirectoryResult>;
+  selectDirectory(): Promise<SafSelectDirectoryResult>;
+  getSelectedDirectories(): Promise<{ directories: SafDirectoryInfo[] }>;
+  validateDirectory(options: { uri: string }): Promise<SafValidationResult>;
+  releaseDirectoryPermission(options: {
+    uri: string;
+  }): Promise<SafReleaseResult>;
   pathKind(options: { path: string }): Promise<{ kind: PathKind }>;
   butlerStart(): Promise<ButlerStatus>;
   butlerStop(): Promise<ButlerStatus>;
@@ -148,6 +223,38 @@ async function callNative<T>(
   }
 }
 
+/**
+ * Maps a structured SAF selection result into the string[] contract expected
+ * by `electron.showOpenDialog` while preserving explicit errors.
+ */
+export function mapSelectResultToFilePaths(
+  res: SafSelectDirectoryResult
+): string[] {
+  if (res.status === "selected" && res.directory?.uri) {
+    return [res.directory.uri];
+  }
+  if (res.status === "cancelled") {
+    return [];
+  }
+  const code: NativeBridgeErrorCode =
+    res.code === "PERMISSION_DENIED" ||
+    res.code === "INVALID_URI" ||
+    res.code === "MISSING_DOCUMENT" ||
+    res.code === "NOT_A_DIRECTORY" ||
+    res.code === "PROVIDER_ERROR" ||
+    res.code === "PICKER_ALREADY_ACTIVE" ||
+    res.code === "NO_ACTIVITY_HANDLER"
+      ? res.code
+      : res.status === "permission_denied"
+      ? "PERMISSION_DENIED"
+      : "PROVIDER_ERROR";
+  throw new NativeBridgeError(
+    code,
+    "electron.showOpenDialog",
+    res.message || `Directory selection failed with status "${res.status}".`
+  );
+}
+
 export const androidBridge = {
   getCapabilities: () =>
     callNative("bridge.getCapabilities", () => nativePlugin.getCapabilities()),
@@ -181,8 +288,28 @@ export const androidBridge = {
     const res = await callNative("electron.showOpenDialog", () =>
       nativePlugin.showOpenDialog()
     );
-    return res.filePaths;
+    return mapSelectResultToFilePaths(res);
   },
+
+  selectDirectory: (): Promise<SafSelectDirectoryResult> =>
+    callNative("saf.selectDirectory", () => nativePlugin.selectDirectory()),
+
+  getSelectedDirectories: async (): Promise<SafDirectoryInfo[]> => {
+    const res = await callNative("saf.getSelectedDirectories", () =>
+      nativePlugin.getSelectedDirectories()
+    );
+    return res.directories;
+  },
+
+  validateDirectory: (uri: string): Promise<SafValidationResult> =>
+    callNative("saf.validateDirectory", () =>
+      nativePlugin.validateDirectory({ uri })
+    ),
+
+  releaseDirectoryPermission: (uri: string): Promise<SafReleaseResult> =>
+    callNative("saf.releaseDirectoryPermission", () =>
+      nativePlugin.releaseDirectoryPermission({ uri })
+    ),
 
   pathKind: async (path: string): Promise<PathKind> => {
     const res = await callNative("files.pathKind", () =>

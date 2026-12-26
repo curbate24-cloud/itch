@@ -7,10 +7,17 @@ import {
   ButlerUnavailableError,
   NativeBridgeError,
   UnsupportedInBrowserError,
-} from "web/errors";
-import { androidBridge, isAndroidNative } from "web/native-bridge";
-import * as nodeUrl from "web/node-shims/url";
-import * as qs from "web/node-shims/querystring";
+} from "./errors";
+import {
+  androidBridge,
+  isAndroidNative,
+  type SafDirectoryInfo,
+  type SafReleaseResult,
+  type SafSelectDirectoryResult,
+  type SafValidationResult,
+} from "./native-bridge";
+import * as nodeUrl from "./node-shims/url";
+import * as qs from "./node-shims/querystring";
 
 declare const __APP_VERSION__: string;
 
@@ -227,4 +234,48 @@ export const butlerd = {
     throw new ButlerUnavailableError(requestMessage);
   },
   createRequest,
+};
+
+export const saf = {
+  selectDirectory: async (): Promise<SafSelectDirectoryResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.selectDirectory();
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.selectDirectory",
+      "requires native Android Storage Access Framework directory picker"
+    );
+  },
+
+  getSelectedDirectories: async (): Promise<SafDirectoryInfo[]> => {
+    if (isAndroidNative()) {
+      return androidBridge.getSelectedDirectories();
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.getSelectedDirectories",
+      "requires native Android Storage Access Framework persisted permissions"
+    );
+  },
+
+  validateDirectory: async (uri: string): Promise<SafValidationResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.validateDirectory(uri);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.validateDirectory",
+      "requires native Android Storage Access Framework access validation"
+    );
+  },
+
+  releaseDirectoryPermission: async (
+    uri: string
+  ): Promise<SafReleaseResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.releaseDirectoryPermission(uri);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.releaseDirectoryPermission",
+      "requires native Android Storage Access Framework permission management"
+    );
+  },
 };

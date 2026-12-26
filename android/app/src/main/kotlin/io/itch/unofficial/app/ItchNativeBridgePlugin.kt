@@ -1,14 +1,17 @@
 package io.itch.unofficial.app
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import androidx.activity.result.ActivityResult
 import com.getcapacitor.JSObject
 import com.getcapacitor.Plugin
 import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
+import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import java.io.File
 import java.nio.file.Files
@@ -16,6 +19,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Phase 3A Native Android Bridge Foundation.
@@ -51,10 +55,13 @@ class ItchNativeBridgePlugin : Plugin() {
 
     private var butlerListenerToken: Int? = null
     private lateinit var butlerManager: ButlerProcessManager
+    private lateinit var safManager: SafDirectoryManager
+    private val directoryPickerActive = AtomicBoolean(false)
 
     override fun load() {
         super.load()
         butlerManager = ButlerProcessManager.getInstance(context)
+        safManager = SafDirectoryManager(context.applicationContext)
         butlerListenerToken = butlerManager.addListener(object : ButlerProcessManager.EventListener {
             override fun onStateChanged(status: ButlerProcessManager.StatusSnapshot) {
                 if (destroyed) return
@@ -95,6 +102,9 @@ class ItchNativeBridgePlugin : Plugin() {
         // genuinely finishing.
         val changingConfig = activity?.isChangingConfigurations == true
         val finishing = activity?.isFinishing == true
+        if (!changingConfig) {
+            directoryPickerActive.set(false)
+        }
         if (!changingConfig && finishing && ::butlerManager.isInitialized) {
             Thread({
                 try {
@@ -198,10 +208,11 @@ class ItchNativeBridgePlugin : Plugin() {
             put("getUserCacheSize", "implemented")
             put("openExternalUrl", "implemented")
             put("readAppLog", "deferred")
-            put("showOpenDialog", "deferred")
+            put("showOpenDialog", "implemented")
             put("pathKind", "deferred")
             put("butlerdCall", "implemented")
             put("butlerLifecycle", "implemented")
+            put("safDirectory", "implemented")
             put("getPathForFile", "unsupported")
             put("getGPUFeatureStatus", "unsupported")
             put("legacyMarketPath", "unsupported")
@@ -408,12 +419,148 @@ class ItchNativeBridgePlugin : Plugin() {
 
     @PluginMethod
     fun showOpenDialog(call: PluginCall) {
-        rejectTyped(
-            call,
-            CODE_NOT_IMPLEMENTED,
-            "electron.showOpenDialog",
-            "SAF file picker is deferred to a later Android phase."
-        )
+        selectDirectory(call)
+    }
+
+    @PluginMethod
+    fun selectDirectory(call: PluginCall) {
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            call.resolve(
+                JSObject.fromJSONObject(
+                    SafDirectoryManager.SelectResult(
+                        status = SafDirectoryManager.STATUS_PROVIDER_ERROR,
+                        code = CODE_NO_HANDLER,
+                        message = "No active Android activity available to launch directory picker."
+                    ).toJson()
+                )
+            )
+            return
+        }
+
+        if (!directoryPickerActive.compareAndSet(false, true)) {
+            call.resolve(
+                JSObject.fromJSONObject(
+                    SafDirectoryManager.SelectResult(
+                        status = SafDirectoryManager.STATUS_PROVIDER_ERROR,
+                        code = SafDirectoryManager.CODE_PICKER_BUSY,
+                        message = "A directory picker request is already active."
+                    ).toJson()
+                )
+            )
+            return
+        }
+
+        val intent = safManager.buildOpenDocumentTreeIntent()
+        // Rely on catching ActivityNotFoundException instead of resolveActivity(),
+        // which can falsely return null on Android 11+ (targetSdk 36) without <queries>.
+        currentActivity.runOnUiThread {
+            if (destroyed || currentActivity.isFinishing || currentActivity.isDestroyed) {
+                directoryPickerActive.set(false)
+                call.resolve(
+                    JSObject.fromJSONObject(
+                        SafDirectoryManager.SelectResult(
+                            status = SafDirectoryManager.STATUS_PROVIDER_ERROR,
+                            code = CODE_NO_HANDLER,
+                            message = "Activity is no longer available to launch directory picker."
+                        ).toJson()
+                    )
+                )
+                return@runOnUiThread
+            }
+            try {
+                // Capacitor preserves the PluginCall across Activity recreation and delivers
+                // the picker result to handleSelectDirectoryResult.
+                startActivityForResult(call, intent, "handleSelectDirectoryResult")
+            } catch (ex: ActivityNotFoundException) {
+                directoryPickerActive.set(false)
+                call.resolve(
+                    JSObject.fromJSONObject(
+                        SafDirectoryManager.SelectResult(
+                            status = SafDirectoryManager.STATUS_PROVIDER_ERROR,
+                            code = CODE_NO_HANDLER,
+                            message = ex.message ?: "No document picker activity found."
+                        ).toJson()
+                    )
+                )
+            } catch (ex: SecurityException) {
+                directoryPickerActive.set(false)
+                call.resolve(
+                    JSObject.fromJSONObject(
+                        SafDirectoryManager.SelectResult(
+                            status = SafDirectoryManager.STATUS_PERMISSION_DENIED,
+                            code = SafDirectoryManager.CODE_PERMISSION_DENIED,
+                            message = ex.message ?: "Android denied launching the document picker."
+                        ).toJson()
+                    )
+                )
+            } catch (ex: IllegalStateException) {
+                directoryPickerActive.set(false)
+                call.resolve(
+                    JSObject.fromJSONObject(
+                        SafDirectoryManager.SelectResult(
+                            status = SafDirectoryManager.STATUS_PROVIDER_ERROR,
+                            code = SafDirectoryManager.CODE_PROVIDER_ERROR,
+                            message = ex.message ?: "Unable to launch document picker in current Activity state."
+                        ).toJson()
+                    )
+                )
+            }
+        }
+    }
+
+    @ActivityCallback
+    private fun handleSelectDirectoryResult(call: PluginCall?, result: ActivityResult) {
+        directoryPickerActive.set(false)
+        if (call == null) {
+            return
+        }
+
+        if (result.resultCode != Activity.RESULT_OK) {
+            call.resolve(
+                JSObject.fromJSONObject(
+                    SafDirectoryManager.SelectResult(
+                        status = SafDirectoryManager.STATUS_CANCELLED,
+                        message = "Directory selection cancelled by user."
+                    ).toJson()
+                )
+            )
+            return
+        }
+
+        val data = result.data
+        val treeUri = data?.data
+        val intentFlags = data?.flags ?: 0
+        runInBackground(call, "saf.selectDirectory") {
+            val outcome = safManager.persistSelection(treeUri, intentFlags)
+            call.resolve(JSObject.fromJSONObject(outcome.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun getSelectedDirectories(call: PluginCall) {
+        runInBackground(call, "saf.getSelectedDirectories") {
+            val directories = safManager.getSelectedDirectoriesJson()
+            call.resolve(JSObject().put("directories", directories))
+        }
+    }
+
+    @PluginMethod
+    fun validateDirectory(call: PluginCall) {
+        val rawUri = call.getString("uri")
+        runInBackground(call, "saf.validateDirectory") {
+            val validation = safManager.validateDirectory(rawUri)
+            call.resolve(JSObject.fromJSONObject(validation.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun releaseDirectoryPermission(call: PluginCall) {
+        val rawUri = call.getString("uri")
+        runInBackground(call, "saf.releaseDirectoryPermission") {
+            val release = safManager.releaseDirectoryPermission(rawUri)
+            call.resolve(JSObject.fromJSONObject(release.toJson()))
+        }
     }
 
     @PluginMethod
