@@ -1,0 +1,1016 @@
+package io.itch.unofficial.app
+
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.util.Log
+import androidx.documentfile.provider.DocumentFile
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.UUID
+
+/**
+ * Phase 3F isolated native Android SAF file-operations proof of concept.
+ *
+ * Uses ContentResolver and DocumentFile strictly within a persisted SAF tree
+ * authorized by SafDirectoryManager. Never converts content:// URIs into POSIX
+ * paths, never requests broad storage permissions, never silently overwrites
+ * existing user files, and never deletes the tree root.
+ */
+class SafFileOperations(
+    private val appContext: Context,
+    private val safManager: SafDirectoryManager = SafDirectoryManager(appContext),
+) {
+
+    companion object {
+        private const val TAG = "SafFileOperations"
+
+        const val DEFAULT_COPY_BUFFER_BYTES = 64 * 1024
+        const val MIN_BUFFER_BYTES = 1024
+        const val MAX_BUFFER_BYTES = 1024 * 1024
+        const val DEFAULT_MAX_READ_BYTES = 1 * 1024 * 1024
+        private const val MAX_DISPLAY_NAME_LENGTH = 200
+
+        const val STATUS_OK = "ok"
+        const val STATUS_CANCELLED = "cancelled"
+        const val STATUS_ERROR = "error"
+
+        const val CODE_INVALID_URI = SafDirectoryManager.CODE_INVALID_URI
+        const val CODE_INVALID_NAME = "INVALID_NAME"
+        const val CODE_PERMISSION_DENIED = SafDirectoryManager.CODE_PERMISSION_DENIED
+        const val CODE_MISSING_DOCUMENT = SafDirectoryManager.CODE_MISSING_DOCUMENT
+        const val CODE_NOT_A_DIRECTORY = SafDirectoryManager.CODE_NOT_A_DIRECTORY
+        const val CODE_NOT_A_FILE = "NOT_A_FILE"
+        const val CODE_FILE_EXISTS = "FILE_EXISTS"
+        const val CODE_FILE_TOO_LARGE = "FILE_TOO_LARGE"
+        const val CODE_CANCELLED = "CANCELLED"
+        const val CODE_IO_ERROR = "IO_ERROR"
+        const val CODE_PROVIDER_ERROR = SafDirectoryManager.CODE_PROVIDER_ERROR
+
+        /**
+         * Validates a single document display name (not a path). Rejects blank
+         * names, leading/trailing whitespace, dot segments, path separators,
+         * ASCII control characters, and overly long names.
+         */
+        fun validateDisplayName(rawName: String?): String? {
+            if (rawName == null || rawName.isEmpty()) return null
+            if (rawName.length > MAX_DISPLAY_NAME_LENGTH) return null
+            if (rawName.any { it.code < 0x20 || it.code == 0x7F }) return null
+            if (rawName != rawName.trim()) return null
+            if (rawName == "." || rawName == "..") return null
+            if (rawName.contains('/') || rawName.contains('\\')) return null
+            return rawName
+        }
+
+        fun generateTempFileName(prefix: String = "itch-saf-poc-", extension: String = ".tmp"): String {
+            val safePrefix = prefix.replace(Regex("[^a-zA-Z0-9._-]"), "")
+            val safeExt = extension.replace(Regex("[^a-zA-Z0-9._-]"), "")
+            return "$safePrefix${UUID.randomUUID()}$safeExt"
+        }
+
+        fun toHex(bytes: ByteArray): String {
+            val chars = CharArray(bytes.size * 2)
+            val alphabet = "0123456789abcdef"
+            for (i in bytes.indices) {
+                val v = bytes[i].toInt() and 0xFF
+                chars[i * 2] = alphabet[v ushr 4]
+                chars[i * 2 + 1] = alphabet[v and 0x0F]
+            }
+            return String(chars)
+        }
+
+        /**
+         * Bounded-memory streaming copy with SHA-256 verification and
+         * cancellation support. Always closes both streams on success,
+         * cancellation, or exception.
+         */
+        fun streamCopyWithDigest(
+            input: InputStream,
+            output: OutputStream,
+            bufferSize: Int = DEFAULT_COPY_BUFFER_BYTES,
+            isCancelled: (() -> Boolean)? = null,
+        ): StreamCopyOutcome {
+            if (bufferSize < MIN_BUFFER_BYTES || bufferSize > MAX_BUFFER_BYTES) {
+                // Ensure caller-passed streams are still closed on invalid bufferSize.
+                input.use {
+                    output.use { }
+                }
+                return StreamCopyOutcome(
+                    status = STATUS_ERROR,
+                    bytesCopied = 0L,
+                    errorCode = CODE_IO_ERROR,
+                    errorMessage = "Buffer size must be between $MIN_BUFFER_BYTES and $MAX_BUFFER_BYTES bytes."
+                )
+            }
+
+            return input.use { inStream ->
+                output.use { outStream ->
+                    val buffer = ByteArray(bufferSize)
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var totalBytes = 0L
+                    try {
+                        while (true) {
+                            if (isCancelled?.invoke() == true) {
+                                return@use StreamCopyOutcome(
+                                    status = STATUS_CANCELLED,
+                                    bytesCopied = totalBytes,
+                                    cancelled = true,
+                                    errorCode = CODE_CANCELLED,
+                                    errorMessage = "Streaming copy cancelled."
+                                )
+                            }
+                            val read = inStream.read(buffer)
+                            if (read < 0) {
+                                break
+                            }
+                            if (read == 0) {
+                                continue
+                            }
+                            if (isCancelled?.invoke() == true) {
+                                return@use StreamCopyOutcome(
+                                    status = STATUS_CANCELLED,
+                                    bytesCopied = totalBytes,
+                                    cancelled = true,
+                                    errorCode = CODE_CANCELLED,
+                                    errorMessage = "Streaming copy cancelled."
+                                )
+                            }
+                            outStream.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            totalBytes += read.toLong()
+                        }
+                        outStream.flush()
+                        StreamCopyOutcome(
+                            status = STATUS_OK,
+                            bytesCopied = totalBytes,
+                            sha256 = toHex(digest.digest()),
+                        )
+                    } catch (ex: IOException) {
+                        StreamCopyOutcome(
+                            status = STATUS_ERROR,
+                            bytesCopied = totalBytes,
+                            errorCode = CODE_IO_ERROR,
+                            errorMessage = ex.message ?: "I/O error during streaming copy."
+                        )
+                    } catch (ex: SecurityException) {
+                        StreamCopyOutcome(
+                            status = STATUS_ERROR,
+                            bytesCopied = totalBytes,
+                            errorCode = CODE_PERMISSION_DENIED,
+                            errorMessage = ex.message ?: "Permission revoked during streaming copy."
+                        )
+                    } catch (ex: Exception) {
+                        StreamCopyOutcome(
+                            status = STATUS_ERROR,
+                            bytesCopied = totalBytes,
+                            errorCode = CODE_PROVIDER_ERROR,
+                            errorMessage = ex.message ?: "Unexpected error during streaming copy."
+                        )
+                    }
+                }
+            }
+        }
+
+        /**
+         * Bounded streaming UTF-8 reader that refuses inputs exceeding maxBytes
+         * instead of loading arbitrary files into memory. Always closes input.
+         */
+        fun readStreamUtf8Bounded(
+            input: InputStream,
+            maxBytes: Int = DEFAULT_MAX_READ_BYTES,
+            bufferSize: Int = 8192,
+            isCancelled: (() -> Boolean)? = null,
+        ): BoundedReadOutcome {
+            return input.use { inStream ->
+                if (maxBytes <= 0) {
+                    return@use BoundedReadOutcome(
+                        status = STATUS_ERROR,
+                        errorCode = CODE_IO_ERROR,
+                        errorMessage = "maxBytes must be positive."
+                    )
+                }
+                val chunkSize = bufferSize.coerceIn(MIN_BUFFER_BYTES, DEFAULT_COPY_BUFFER_BYTES)
+                val buffer = ByteArray(chunkSize)
+                val out = ByteArrayOutputStream(minOf(maxBytes, chunkSize))
+                val digest = MessageDigest.getInstance("SHA-256")
+                var totalBytes = 0L
+
+                try {
+                    while (true) {
+                        if (isCancelled?.invoke() == true) {
+                            return@use BoundedReadOutcome(
+                                status = STATUS_CANCELLED,
+                                bytesRead = totalBytes,
+                                errorCode = CODE_CANCELLED,
+                                errorMessage = "Streaming read cancelled."
+                            )
+                        }
+                        val read = inStream.read(buffer)
+                        if (read < 0) {
+                            break
+                        }
+                        if (read == 0) {
+                            continue
+                        }
+                        totalBytes += read.toLong()
+                        if (totalBytes > maxBytes.toLong()) {
+                            return@use BoundedReadOutcome(
+                                status = STATUS_ERROR,
+                                bytesRead = totalBytes,
+                                errorCode = CODE_FILE_TOO_LARGE,
+                                errorMessage = "File exceeds maximum UTF-8 read limit of $maxBytes bytes."
+                            )
+                        }
+                        out.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                    }
+                    BoundedReadOutcome(
+                        status = STATUS_OK,
+                        content = out.toString(StandardCharsets.UTF_8.name()),
+                        bytesRead = totalBytes,
+                        sha256 = toHex(digest.digest()),
+                    )
+                } catch (ex: IOException) {
+                    BoundedReadOutcome(
+                        status = STATUS_ERROR,
+                        bytesRead = totalBytes,
+                        errorCode = CODE_IO_ERROR,
+                        errorMessage = ex.message ?: "I/O error while reading file."
+                    )
+                } catch (ex: SecurityException) {
+                    BoundedReadOutcome(
+                        status = STATUS_ERROR,
+                        bytesRead = totalBytes,
+                        errorCode = CODE_PERMISSION_DENIED,
+                        errorMessage = ex.message ?: "Permission revoked while reading file."
+                    )
+                } catch (ex: Exception) {
+                    BoundedReadOutcome(
+                        status = STATUS_ERROR,
+                        bytesRead = totalBytes,
+                        errorCode = CODE_PROVIDER_ERROR,
+                        errorMessage = ex.message ?: "Unexpected error while reading file."
+                    )
+                }
+            }
+        }
+    }
+
+    data class StreamCopyOutcome(
+        val status: String,
+        val bytesCopied: Long,
+        val sha256: String? = null,
+        val cancelled: Boolean = false,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class BoundedReadOutcome(
+        val status: String,
+        val content: String? = null,
+        val bytesRead: Long = 0L,
+        val sha256: String? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class FileEntry(
+        val uri: String,
+        val name: String,
+        val mimeType: String?,
+        val isDirectory: Boolean,
+        val sizeBytes: Long,
+        val lastModifiedMs: Long,
+        val canRead: Boolean,
+        val canWrite: Boolean,
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("uri", uri)
+            .put("name", name)
+            .put("mimeType", mimeType ?: JSONObject.NULL)
+            .put("isDirectory", isDirectory)
+            .put("sizeBytes", sizeBytes)
+            .put("lastModifiedMs", lastModifiedMs)
+            .put("canRead", canRead)
+            .put("canWrite", canWrite)
+    }
+
+    data class ListFilesResult(
+        val ok: Boolean,
+        val files: List<FileEntry> = emptyList(),
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    ) {
+        fun toJson(): JSONObject {
+            val arr = JSONArray()
+            files.forEach { arr.put(it.toJson()) }
+            return JSONObject()
+                .put("ok", ok)
+                .put("files", arr)
+                .put("errorCode", errorCode ?: JSONObject.NULL)
+                .put("errorMessage", errorMessage ?: JSONObject.NULL)
+        }
+    }
+
+    data class CreateFileResult(
+        val ok: Boolean,
+        val file: FileEntry? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class WriteFileResult(
+        val ok: Boolean,
+        val uri: String,
+        val bytesWritten: Long = 0L,
+        val sha256: String? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class ReadFileResult(
+        val ok: Boolean,
+        val uri: String,
+        val content: String? = null,
+        val bytesRead: Long = 0L,
+        val sha256: String? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class CopyFileResult(
+        val ok: Boolean,
+        val status: String,
+        val sourceUri: String,
+        val destination: FileEntry? = null,
+        val bytesCopied: Long = 0L,
+        val sha256: String? = null,
+        val partialCleanedUp: Boolean? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class DeleteFileResult(
+        val ok: Boolean,
+        val uri: String,
+        val deleted: Boolean = false,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    private sealed class AuthorizedTree {
+        data class Ready(
+            val uri: Uri,
+            val documentFile: DocumentFile,
+            val validation: SafDirectoryManager.ValidationResult,
+        ) : AuthorizedTree()
+
+        data class Denied(
+            val errorCode: String,
+            val errorMessage: String,
+        ) : AuthorizedTree()
+    }
+
+    private sealed class VerifiedChild {
+        data class Ready(
+            val uri: Uri,
+            val documentFile: DocumentFile,
+        ) : VerifiedChild()
+
+        data class Denied(
+            val errorCode: String,
+            val errorMessage: String,
+        ) : VerifiedChild()
+    }
+
+    private fun authorizeTree(
+        rawTreeUri: String?,
+        requireRead: Boolean,
+        requireWrite: Boolean,
+    ): AuthorizedTree {
+        val validation = safManager.validateDirectory(rawTreeUri)
+        if (!validation.valid) {
+            return AuthorizedTree.Denied(
+                errorCode = validation.errorCode ?: CODE_PROVIDER_ERROR,
+                errorMessage = validation.errorMessage ?: "SAF directory is not accessible."
+            )
+        }
+        if (requireRead && (!validation.hasPersistedRead || !validation.canRead)) {
+            return AuthorizedTree.Denied(
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = "Directory does not have persisted read permission."
+            )
+        }
+        if (requireWrite && (!validation.hasPersistedWrite || !validation.canWrite)) {
+            return AuthorizedTree.Denied(
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = "Directory does not have persisted write permission."
+            )
+        }
+
+        val parsedTree = SafDirectoryManager.validateContentUriString(validation.uri)
+            ?: return AuthorizedTree.Denied(
+                errorCode = CODE_INVALID_URI,
+                errorMessage = "Validated tree URI could not be parsed."
+            )
+
+        val dir = try {
+            DocumentFile.fromTreeUri(appContext, parsedTree)
+        } catch (ex: SecurityException) {
+            return AuthorizedTree.Denied(
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = ex.message ?: "Access to SAF tree was denied."
+            )
+        } catch (ex: Exception) {
+            return AuthorizedTree.Denied(
+                errorCode = CODE_PROVIDER_ERROR,
+                errorMessage = ex.message ?: "Failed to open SAF tree handle."
+            )
+        } ?: return AuthorizedTree.Denied(
+            errorCode = CODE_MISSING_DOCUMENT,
+            errorMessage = "Document provider returned no handle for SAF tree."
+        )
+
+        return AuthorizedTree.Ready(parsedTree, dir, validation)
+    }
+
+    /**
+     * Verifies a candidate child document URI belongs strictly inside the
+     * authorized tree URI (same authority, same tree document ID, distinct
+     * document ID so the tree root itself can never match).
+     */
+    fun verifyChildDocumentInTree(treeUri: Uri, rawChildUri: String?): Uri? {
+        val childUri = SafDirectoryManager.validateContentUriString(rawChildUri) ?: return null
+        if (childUri == treeUri) return null
+        if (childUri.authority != treeUri.authority) return null
+
+        return try {
+            if (!DocumentsContract.isTreeUri(treeUri) || !DocumentsContract.isTreeUri(childUri)) {
+                return null
+            }
+            val treeId = DocumentsContract.getTreeDocumentId(treeUri)
+            val childTreeId = DocumentsContract.getTreeDocumentId(childUri)
+            if (treeId.isNullOrBlank() || treeId != childTreeId) {
+                return null
+            }
+            val childDocId = DocumentsContract.getDocumentId(childUri)
+            if (childDocId.isNullOrBlank() || childDocId == treeId) {
+                return null
+            }
+            childUri
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun resolveVerifiedChild(
+        treeUri: Uri,
+        rawChildUri: String?,
+        mustBeFile: Boolean,
+    ): VerifiedChild {
+        val parsed = SafDirectoryManager.validateContentUriString(rawChildUri)
+            ?: return VerifiedChild.Denied(
+                errorCode = CODE_INVALID_URI,
+                errorMessage = "Invalid child document URI."
+            )
+
+        if (parsed == treeUri) {
+            return VerifiedChild.Denied(
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = "Refusing to operate directly on the SAF tree root."
+            )
+        }
+
+        val childUri = verifyChildDocumentInTree(treeUri, rawChildUri)
+            ?: return VerifiedChild.Denied(
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = "Document URI does not belong to the authorized SAF tree."
+            )
+
+        return try {
+            val doc = DocumentFile.fromSingleUri(appContext, childUri)
+                ?: return VerifiedChild.Denied(
+                    errorCode = CODE_MISSING_DOCUMENT,
+                    errorMessage = "Document provider returned no handle for child URI."
+                )
+
+            if (!doc.exists()) {
+                return VerifiedChild.Denied(
+                    errorCode = CODE_MISSING_DOCUMENT,
+                    errorMessage = "Target document does not exist."
+                )
+            }
+
+            if (mustBeFile && doc.isDirectory) {
+                return VerifiedChild.Denied(
+                    errorCode = CODE_NOT_A_FILE,
+                    errorMessage = "Target document is a directory, not a file."
+                )
+            }
+
+            VerifiedChild.Ready(childUri, doc)
+        } catch (ex: SecurityException) {
+            VerifiedChild.Denied(
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = ex.message ?: "Permission denied for child document."
+            )
+        } catch (ex: FileNotFoundException) {
+            VerifiedChild.Denied(
+                errorCode = CODE_MISSING_DOCUMENT,
+                errorMessage = ex.message ?: "Target document could not be found."
+            )
+        } catch (ex: Exception) {
+            VerifiedChild.Denied(
+                errorCode = CODE_PROVIDER_ERROR,
+                errorMessage = ex.message ?: "Document provider failed resolving child document."
+            )
+        }
+    }
+
+    private fun toFileEntry(doc: DocumentFile): FileEntry {
+        return FileEntry(
+            uri = doc.uri.toString(),
+            name = try {
+                doc.name ?: ""
+            } catch (_: Exception) {
+                ""
+            },
+            mimeType = try {
+                doc.type
+            } catch (_: Exception) {
+                null
+            },
+            isDirectory = try {
+                doc.isDirectory
+            } catch (_: Exception) {
+                false
+            },
+            sizeBytes = try {
+                doc.length().coerceAtLeast(0L)
+            } catch (_: Exception) {
+                0L
+            },
+            lastModifiedMs = try {
+                doc.lastModified().coerceAtLeast(0L)
+            } catch (_: Exception) {
+                0L
+            },
+            canRead = try {
+                doc.canRead()
+            } catch (_: Exception) {
+                false
+            },
+            canWrite = try {
+                doc.canWrite()
+            } catch (_: Exception) {
+                false
+            },
+        )
+    }
+
+    private fun openOutputStreamSafe(uri: Uri): OutputStream? {
+        val resolver = appContext.contentResolver
+        return try {
+            resolver.openOutputStream(uri, "wt") ?: resolver.openOutputStream(uri, "w")
+        } catch (_: IllegalArgumentException) {
+            resolver.openOutputStream(uri, "w")
+        } catch (_: UnsupportedOperationException) {
+            resolver.openOutputStream(uri, "w")
+        }
+    }
+
+    fun listFiles(rawTreeUri: String?): ListFilesResult {
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = false)
+        if (auth is AuthorizedTree.Denied) {
+            return ListFilesResult(ok = false, errorCode = auth.errorCode, errorMessage = auth.errorMessage)
+        }
+        auth as AuthorizedTree.Ready
+
+        return try {
+            val entries = auth.documentFile.listFiles()
+                .map { toFileEntry(it) }
+                .sortedWith(compareBy<FileEntry>({ !it.isDirectory }, { it.name.lowercase() }))
+            Log.i(TAG, "listFiles ok (authority=${auth.uri.authority}, count=${entries.size})")
+            ListFilesResult(ok = true, files = entries)
+        } catch (ex: SecurityException) {
+            ListFilesResult(ok = false, errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "Permission denied listing directory.")
+        } catch (ex: FileNotFoundException) {
+            ListFilesResult(ok = false, errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "Directory not found.")
+        } catch (ex: Exception) {
+            ListFilesResult(ok = false, errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed listing directory.")
+        }
+    }
+
+    fun createFile(
+        rawTreeUri: String?,
+        rawName: String?,
+        mimeType: String = "text/plain",
+    ): CreateFileResult {
+        val validName = validateDisplayName(rawName)
+            ?: return CreateFileResult(
+                ok = false,
+                errorCode = CODE_INVALID_NAME,
+                errorMessage = "Invalid file name: path separators, dot segments, control characters, and blank names are rejected."
+            )
+
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = true)
+        if (auth is AuthorizedTree.Denied) {
+            return CreateFileResult(ok = false, errorCode = auth.errorCode, errorMessage = auth.errorMessage)
+        }
+        auth as AuthorizedTree.Ready
+
+        return try {
+            if (auth.documentFile.findFile(validName) != null) {
+                return CreateFileResult(
+                    ok = false,
+                    errorCode = CODE_FILE_EXISTS,
+                    errorMessage = "A file or directory with this name already exists; refusing to overwrite."
+                )
+            }
+
+            val created = auth.documentFile.createFile(mimeType, validName)
+                ?: return CreateFileResult(
+                    ok = false,
+                    errorCode = CODE_PROVIDER_ERROR,
+                    errorMessage = "Document provider failed to create file."
+                )
+
+            val actualName = try {
+                created.name
+            } catch (_: Exception) {
+                null
+            }
+            if (actualName != validName) {
+                // Provider likely auto-renamed due to a concurrent name collision;
+                // remove only the document we just created and refuse cleanly.
+                try {
+                    created.delete()
+                } catch (_: Exception) {
+                    // Best-effort cleanup of newly created collision file.
+                }
+                return CreateFileResult(
+                    ok = false,
+                    errorCode = CODE_FILE_EXISTS,
+                    errorMessage = "Provider created a renamed file due to an existing collision; aborted."
+                )
+            }
+
+            if (verifyChildDocumentInTree(auth.uri, created.uri.toString()) == null) {
+                try {
+                    created.delete()
+                } catch (_: Exception) {
+                    // Best-effort cleanup.
+                }
+                return CreateFileResult(
+                    ok = false,
+                    errorCode = CODE_PROVIDER_ERROR,
+                    errorMessage = "Provider returned a document URI outside the authorized SAF tree."
+                )
+            }
+
+            val entry = toFileEntry(created)
+            Log.i(TAG, "createFile ok (authority=${auth.uri.authority})")
+            CreateFileResult(ok = true, file = entry)
+        } catch (ex: SecurityException) {
+            CreateFileResult(ok = false, errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "Permission denied creating file.")
+        } catch (ex: FileNotFoundException) {
+            CreateFileResult(ok = false, errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "Target directory no longer exists.")
+        } catch (ex: Exception) {
+            CreateFileResult(ok = false, errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed creating file.")
+        }
+    }
+
+    /**
+     * Writes UTF-8 text into a newly created (empty) child file inside treeUri.
+     * Refuses to overwrite non-empty existing files to protect user data.
+     */
+    fun writeUtf8(
+        rawTreeUri: String?,
+        rawFileUri: String?,
+        content: String,
+    ): WriteFileResult {
+        val original = rawFileUri?.trim().orEmpty()
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = true)
+        if (auth is AuthorizedTree.Denied) {
+            return WriteFileResult(ok = false, uri = original, errorCode = auth.errorCode, errorMessage = auth.errorMessage)
+        }
+        auth as AuthorizedTree.Ready
+
+        val child = resolveVerifiedChild(auth.uri, rawFileUri, mustBeFile = true)
+        if (child is VerifiedChild.Denied) {
+            return WriteFileResult(ok = false, uri = original, errorCode = child.errorCode, errorMessage = child.errorMessage)
+        }
+        child as VerifiedChild.Ready
+
+        val existingLength = try {
+            child.documentFile.length()
+        } catch (_: Exception) {
+            -1L
+        }
+        if (existingLength > 0L) {
+            return WriteFileResult(
+                ok = false,
+                uri = child.uri.toString(),
+                errorCode = CODE_FILE_EXISTS,
+                errorMessage = "Refusing to overwrite non-empty existing file."
+            )
+        }
+
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        return try {
+            val outStream = openOutputStreamSafe(child.uri)
+                ?: return WriteFileResult(
+                    ok = false,
+                    uri = child.uri.toString(),
+                    errorCode = CODE_IO_ERROR,
+                    errorMessage = "Document provider returned null OutputStream."
+                )
+
+            outStream.use { stream ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                var offset = 0
+                while (offset < bytes.size) {
+                    val count = minOf(DEFAULT_COPY_BUFFER_BYTES, bytes.size - offset)
+                    stream.write(bytes, offset, count)
+                    digest.update(bytes, offset, count)
+                    offset += count
+                }
+                stream.flush()
+                val sha256 = toHex(digest.digest())
+                Log.i(TAG, "writeUtf8 ok (authority=${auth.uri.authority}, bytes=${bytes.size})")
+                WriteFileResult(
+                    ok = true,
+                    uri = child.uri.toString(),
+                    bytesWritten = bytes.size.toLong(),
+                    sha256 = sha256,
+                )
+            }
+        } catch (ex: SecurityException) {
+            WriteFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "Permission denied writing file.")
+        } catch (ex: FileNotFoundException) {
+            WriteFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "Target file not found.")
+        } catch (ex: IOException) {
+            WriteFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_IO_ERROR, errorMessage = ex.message ?: "I/O error writing file.")
+        } catch (ex: Exception) {
+            WriteFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Unexpected error writing file.")
+        }
+    }
+
+    fun readUtf8(
+        rawTreeUri: String?,
+        rawFileUri: String?,
+        maxBytes: Int = DEFAULT_MAX_READ_BYTES,
+        isCancelled: (() -> Boolean)? = null,
+    ): ReadFileResult {
+        val original = rawFileUri?.trim().orEmpty()
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = false)
+        if (auth is AuthorizedTree.Denied) {
+            return ReadFileResult(ok = false, uri = original, errorCode = auth.errorCode, errorMessage = auth.errorMessage)
+        }
+        auth as AuthorizedTree.Ready
+
+        val child = resolveVerifiedChild(auth.uri, rawFileUri, mustBeFile = true)
+        if (child is VerifiedChild.Denied) {
+            return ReadFileResult(ok = false, uri = original, errorCode = child.errorCode, errorMessage = child.errorMessage)
+        }
+        child as VerifiedChild.Ready
+
+        return try {
+            val inStream = appContext.contentResolver.openInputStream(child.uri)
+                ?: return ReadFileResult(
+                    ok = false,
+                    uri = child.uri.toString(),
+                    errorCode = CODE_IO_ERROR,
+                    errorMessage = "Document provider returned null InputStream."
+                )
+
+            val outcome = readStreamUtf8Bounded(inStream, maxBytes = maxBytes, isCancelled = isCancelled)
+            if (outcome.status == STATUS_OK) {
+                Log.i(TAG, "readUtf8 ok (authority=${auth.uri.authority}, bytes=${outcome.bytesRead})")
+                ReadFileResult(
+                    ok = true,
+                    uri = child.uri.toString(),
+                    content = outcome.content,
+                    bytesRead = outcome.bytesRead,
+                    sha256 = outcome.sha256,
+                )
+            } else {
+                ReadFileResult(
+                    ok = false,
+                    uri = child.uri.toString(),
+                    bytesRead = outcome.bytesRead,
+                    errorCode = outcome.errorCode ?: CODE_IO_ERROR,
+                    errorMessage = outcome.errorMessage ?: "Failed reading file."
+                )
+            }
+        } catch (ex: SecurityException) {
+            ReadFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "Permission denied reading file.")
+        } catch (ex: FileNotFoundException) {
+            ReadFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "Source file not found.")
+        } catch (ex: IOException) {
+            ReadFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_IO_ERROR, errorMessage = ex.message ?: "I/O error reading file.")
+        } catch (ex: Exception) {
+            ReadFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Unexpected error reading file.")
+        }
+    }
+
+    /**
+     * Streams sourceFileUri into a newly created destinationName inside treeUri
+     * using a bounded buffer (64 KiB default). Never overwrites existing files.
+     * On error or cancellation, cleans up ONLY the newly created destination file.
+     */
+    fun copyFile(
+        rawTreeUri: String?,
+        rawSourceFileUri: String?,
+        rawDestinationName: String?,
+        mimeType: String = "application/octet-stream",
+        bufferSize: Int = DEFAULT_COPY_BUFFER_BYTES,
+        isCancelled: (() -> Boolean)? = null,
+    ): CopyFileResult {
+        val originalSource = rawSourceFileUri?.trim().orEmpty()
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = true)
+        if (auth is AuthorizedTree.Denied) {
+            return CopyFileResult(
+                ok = false,
+                status = STATUS_ERROR,
+                sourceUri = originalSource,
+                errorCode = auth.errorCode,
+                errorMessage = auth.errorMessage,
+            )
+        }
+        auth as AuthorizedTree.Ready
+
+        val source = resolveVerifiedChild(auth.uri, rawSourceFileUri, mustBeFile = true)
+        if (source is VerifiedChild.Denied) {
+            return CopyFileResult(
+                ok = false,
+                status = STATUS_ERROR,
+                sourceUri = originalSource,
+                errorCode = source.errorCode,
+                errorMessage = source.errorMessage,
+            )
+        }
+        source as VerifiedChild.Ready
+
+        val created = createFile(auth.uri.toString(), rawDestinationName, mimeType)
+        if (!created.ok || created.file == null) {
+            return CopyFileResult(
+                ok = false,
+                status = STATUS_ERROR,
+                sourceUri = source.uri.toString(),
+                errorCode = created.errorCode ?: CODE_PROVIDER_ERROR,
+                errorMessage = created.errorMessage ?: "Failed to create destination file.",
+            )
+        }
+
+        val destUri = Uri.parse(created.file.uri)
+        val cleanupNewDest = {
+            try {
+                val destDoc = DocumentFile.fromSingleUri(appContext, destUri)
+                destDoc?.delete() == true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val startedMs = System.currentTimeMillis()
+        return try {
+            val inStream = appContext.contentResolver.openInputStream(source.uri)
+            if (inStream == null) {
+                val cleaned = cleanupNewDest()
+                return CopyFileResult(
+                    ok = false,
+                    status = STATUS_ERROR,
+                    sourceUri = source.uri.toString(),
+                    partialCleanedUp = cleaned,
+                    errorCode = CODE_IO_ERROR,
+                    errorMessage = "Document provider returned null InputStream for source file.",
+                )
+            }
+
+            val outcome = inStream.use { safeInput ->
+                val outStream = openOutputStreamSafe(destUri)
+                    ?: return@use StreamCopyOutcome(
+                        status = STATUS_ERROR,
+                        bytesCopied = 0L,
+                        errorCode = CODE_IO_ERROR,
+                        errorMessage = "Document provider returned null OutputStream for destination file.",
+                    )
+                streamCopyWithDigest(safeInput, outStream, bufferSize = bufferSize, isCancelled = isCancelled)
+            }
+
+            if (outcome.status == STATUS_OK) {
+                val refreshed = DocumentFile.fromSingleUri(appContext, destUri)?.let { toFileEntry(it) } ?: created.file
+                val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+                Log.i(TAG, "copyFile ok (authority=${auth.uri.authority}, bytes=${outcome.bytesCopied}, elapsedMs=$elapsedMs)")
+                CopyFileResult(
+                    ok = true,
+                    status = STATUS_OK,
+                    sourceUri = source.uri.toString(),
+                    destination = refreshed,
+                    bytesCopied = outcome.bytesCopied,
+                    sha256 = outcome.sha256,
+                )
+            } else {
+                val cleaned = cleanupNewDest()
+                Log.w(TAG, "copyFile ${outcome.status} (authority=${auth.uri.authority}, bytes=${outcome.bytesCopied}, cleaned=$cleaned)")
+                CopyFileResult(
+                    ok = false,
+                    status = outcome.status,
+                    sourceUri = source.uri.toString(),
+                    bytesCopied = outcome.bytesCopied,
+                    partialCleanedUp = cleaned,
+                    errorCode = outcome.errorCode ?: CODE_IO_ERROR,
+                    errorMessage = outcome.errorMessage ?: "Streaming copy failed.",
+                )
+            }
+        } catch (ex: SecurityException) {
+            val cleaned = cleanupNewDest()
+            CopyFileResult(
+                ok = false,
+                status = STATUS_ERROR,
+                sourceUri = source.uri.toString(),
+                partialCleanedUp = cleaned,
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = ex.message ?: "Permission denied during copy.",
+            )
+        } catch (ex: FileNotFoundException) {
+            val cleaned = cleanupNewDest()
+            CopyFileResult(
+                ok = false,
+                status = STATUS_ERROR,
+                sourceUri = source.uri.toString(),
+                partialCleanedUp = cleaned,
+                errorCode = CODE_MISSING_DOCUMENT,
+                errorMessage = ex.message ?: "Source or destination file disappeared during copy.",
+            )
+        } catch (ex: IOException) {
+            val cleaned = cleanupNewDest()
+            CopyFileResult(
+                ok = false,
+                status = STATUS_ERROR,
+                sourceUri = source.uri.toString(),
+                partialCleanedUp = cleaned,
+                errorCode = CODE_IO_ERROR,
+                errorMessage = ex.message ?: "I/O error during copy.",
+            )
+        } catch (ex: Exception) {
+            val cleaned = cleanupNewDest()
+            CopyFileResult(
+                ok = false,
+                status = STATUS_ERROR,
+                sourceUri = source.uri.toString(),
+                partialCleanedUp = cleaned,
+                errorCode = CODE_PROVIDER_ERROR,
+                errorMessage = ex.message ?: "Unexpected error during copy.",
+            )
+        }
+    }
+
+    /**
+     * Deletes a single file strictly inside treeUri. Never deletes the tree root
+     * or directories.
+     */
+    fun deleteFile(rawTreeUri: String?, rawFileUri: String?): DeleteFileResult {
+        val original = rawFileUri?.trim().orEmpty()
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = true)
+        if (auth is AuthorizedTree.Denied) {
+            return DeleteFileResult(ok = false, uri = original, errorCode = auth.errorCode, errorMessage = auth.errorMessage)
+        }
+        auth as AuthorizedTree.Ready
+
+        val child = resolveVerifiedChild(auth.uri, rawFileUri, mustBeFile = true)
+        if (child is VerifiedChild.Denied) {
+            return DeleteFileResult(ok = false, uri = original, errorCode = child.errorCode, errorMessage = child.errorMessage)
+        }
+        child as VerifiedChild.Ready
+
+        return try {
+            val deleted = child.documentFile.delete()
+            if (!deleted) {
+                return DeleteFileResult(
+                    ok = false,
+                    uri = child.uri.toString(),
+                    deleted = false,
+                    errorCode = CODE_IO_ERROR,
+                    errorMessage = "Document provider returned false when deleting file."
+                )
+            }
+            Log.i(TAG, "deleteFile ok (authority=${auth.uri.authority})")
+            DeleteFileResult(ok = true, uri = child.uri.toString(), deleted = true)
+        } catch (ex: SecurityException) {
+            DeleteFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "Permission denied deleting file.")
+        } catch (ex: FileNotFoundException) {
+            DeleteFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "Target file not found.")
+        } catch (ex: Exception) {
+            DeleteFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed deleting file.")
+        }
+    }
+}
