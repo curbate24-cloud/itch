@@ -8,6 +8,7 @@ import {
 } from "./errors";
 import {
   createSafFileOpsBridge,
+  createSafValidateDirectory,
   mapSelectResultToFilePaths,
   type SafDirectoryInfo,
   type SafFileEntry,
@@ -548,5 +549,66 @@ describe("createSafFileOpsBridge", () => {
         return true;
       }
     );
+  });
+});
+
+describe("createSafValidateDirectory", () => {
+  it("forwards a valid persisted tree URI string unchanged as { uri }", async () => {
+    const persistedUri =
+      "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FItchio";
+    const received: Array<{ uri: string }> = [];
+
+    const validateDirectory = createSafValidateDirectory({
+      validateDirectory: async (options) => {
+        received.push(options);
+        return {
+          valid: true,
+          status: "valid",
+          uri: options.uri,
+          displayName: "Itchio",
+          authority: "com.android.externalstorage.documents",
+          hasPersistedRead: true,
+          hasPersistedWrite: true,
+          persistedAtMs: 1735200000000,
+          exists: true,
+          isDirectory: true,
+          canRead: true,
+          canWrite: true,
+          errorCode: null,
+          errorMessage: null,
+        };
+      },
+    });
+
+    const result = await validateDirectory(persistedUri);
+    assert.deepEqual(received, [{ uri: persistedUri }]);
+    assert.equal(result.valid, true);
+    assert.equal(result.status, "valid");
+    assert.equal(result.uri, persistedUri);
+  });
+
+  it("rejects non-string arguments such as { treeUri } with INVALID_ARGUMENT", async () => {
+    let called = false;
+    const validateDirectory = createSafValidateDirectory({
+      validateDirectory: async () => {
+        called = true;
+        throw new Error("Should not be called with non-string URI");
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        validateDirectory({
+          treeUri:
+            "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2FItchio",
+        } as unknown as string),
+      (err: unknown) => {
+        assert.ok(err instanceof NativeBridgeError);
+        assert.equal(err.code, "INVALID_ARGUMENT");
+        assert.equal(err.capability, "saf.validateDirectory");
+        return true;
+      }
+    );
+    assert.equal(called, false);
   });
 });

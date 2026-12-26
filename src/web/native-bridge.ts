@@ -513,6 +513,27 @@ export function createSafFileOpsBridge(plugin: Partial<SafFileOpsPlugin>) {
 
 const safFileOpsNative = createSafFileOpsBridge(nativePlugin);
 
+export function createSafValidateDirectory(
+  plugin: Pick<ItchNativeBridgePlugin, "validateDirectory">
+) {
+  return (uri: string): Promise<SafValidationResult> => {
+    if (typeof uri !== "string") {
+      return Promise.reject(
+        new NativeBridgeError(
+          "INVALID_ARGUMENT",
+          "saf.validateDirectory",
+          "validateDirectory expects a string URI (validateDirectory(treeUri)), not an options object."
+        )
+      );
+    }
+    return callNative("saf.validateDirectory", () =>
+      plugin.validateDirectory({ uri })
+    );
+  };
+}
+
+const safValidateDirectoryNative = createSafValidateDirectory(nativePlugin);
+
 export const androidBridge = {
   getCapabilities: () =>
     callNative("bridge.getCapabilities", () => nativePlugin.getCapabilities()),
@@ -559,10 +580,7 @@ export const androidBridge = {
     return res.directories;
   },
 
-  validateDirectory: (uri: string): Promise<SafValidationResult> =>
-    callNative("saf.validateDirectory", () =>
-      nativePlugin.validateDirectory({ uri })
-    ),
+  validateDirectory: safValidateDirectoryNative,
 
   releaseDirectoryPermission: (uri: string): Promise<SafReleaseResult> =>
     callNative("saf.releaseDirectoryPermission", () =>
