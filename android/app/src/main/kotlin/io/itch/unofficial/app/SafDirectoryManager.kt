@@ -52,9 +52,11 @@ class SafDirectoryManager(private val appContext: Context) {
          */
         fun validateContentUriString(rawUri: String?): Uri? {
             if (rawUri == null) return null
+            // Check control characters before trimming, since trim() strips
+            // leading/trailing CR and LF characters.
+            if (rawUri.any { it.code < 0x20 || it.code == 0x7F }) return null
             val trimmed = rawUri.trim()
             if (trimmed.isEmpty() || trimmed.length > MAX_URI_LENGTH) return null
-            if (trimmed.any { it == '\r' || it == '\n' || it == '\u0000' }) return null
 
             val parsed = try {
                 Uri.parse(trimmed)
