@@ -1,7 +1,7 @@
 package io.itch.unofficial.butlerpoc
 
 import android.content.Context
-import android.os.Process
+import android.os.Process as AndroidProcess
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -475,7 +475,7 @@ class ButlerPocRunner(private val context: Context) {
             "--transport", "stdio",
             "--low-power",
             "--dbpath", dbPath,
-            "--destiny-pid", Process.myPid().toString(),
+            "--destiny-pid", AndroidProcess.myPid().toString(),
         )
 
         val pb = ProcessBuilder(args).apply {

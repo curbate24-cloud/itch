@@ -4,13 +4,12 @@
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!--
-      android:extractNativeLibs="true" works with packaging.jniLibs.useLegacyPackaging=true
-      so PackageManager extracts libbutler.so to applicationInfo.nativeLibraryDir, which is
-      executable inside the untrusted_app SELinux domain on Android 10+ (API 29+).
+      packaging.jniLibs.useLegacyPackaging=true in app/build.gradle.kts instructs AGP 8.x
+      to inject android:extractNativeLibs="true" into the merged manifest so PackageManager
+      extracts libbutler.so to applicationInfo.nativeLibraryDir (executable in untrusted_app).
     -->
     <application
         android:allowBackup="false"
-        android:extractNativeLibs="true"
         android:label="Butler POC Test App"
         android:theme="@android:style/Theme.DeviceDefault">
 
