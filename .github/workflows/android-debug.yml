@@ -70,15 +70,17 @@ jobs:
       - name: Setup Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build debug APK (requiring verified libbutler.so)
+      - name: Build debug & integrated androidTest APKs (requiring verified libbutler.so)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug -PrequireButlerBinary=true --no-daemon
+          ./gradlew assembleDebug assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon
 
-      - name: Upload debug APK artifact
+      - name: Upload debug & androidTest APK artifacts
         uses: actions/upload-artifact@v4
         with:
           name: itch-unofficial-android-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
           if-no-files-found: error

@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Manages a single persistent official itchio/butler daemon process per Android
@@ -28,14 +30,16 @@ import java.util.concurrent.atomic.AtomicLong
  * Uses newline-delimited JSON-RPC 2.0 over stdio (--transport stdio --low-power),
  * matching Butler's upstream rwctransport framing and the verified Phase 3C POC.
  *
- * Key guarantees:
- * - Launched exclusively from applicationInfo.nativeLibraryDir/libbutler.so
- *   via ProcessBuilder (never System.loadLibrary()).
- * - All writable state (DB, config, HOME, TMPDIR) lives inside app-private storage.
- * - One shared Process instance across concurrent renderer RPC calls and
- *   Activity recreations/backgrounding.
- * - Explicit state machine, 64-bit RPC IDs, bounded timeouts, local cancellation,
- *   EOF/unexpected-exit detection, notification forwarding, and safe restart.
+ * Locking discipline (deadlock-free):
+ * - operationLock (ReentrantLock): serializes blocking lifecycle transitions
+ *   (start, stop, restart) so concurrent start() calls can never kill or
+ *   duplicate an in-flight STARTING instance.
+ * - stateLock (Any): protects only fast in-memory reads/writes of state,
+ *   current, cachedVersion*, lastExit*, and lastError.
+ * - Event listeners are ALWAYS invoked outside both stateLock and operationLock.
+ * - stdout/stderr threads NEVER acquire operationLock.
+ * - cleanupProcessLocked() fails pending RPCs, kills/waits for the child process
+ *   before closing streams (avoiding pipe-buffer deadlocks), then joins IO threads.
  */
 class ButlerProcessManager private constructor(private val appContext: Context) {
 
@@ -228,7 +232,8 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         }
     }
 
-    private val lifecycleLock = Any()
+    private val operationLock = ReentrantLock()
+    private val stateLock = Any()
     private val nextRpcId = AtomicLong(1L)
     private val nextGeneration = AtomicLong(1L)
     private val listenerCount = AtomicInteger(0)
@@ -299,33 +304,35 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
     }
 
     fun status(): StatusSnapshot {
-        val mp = current
         val binary = binaryFile()
-        val alive = mp?.isProcessAlive() == true
-        val effectiveState = if (state == State.RUNNING && !alive) {
-            State.FAILED
-        } else {
-            state
+        return synchronized(stateLock) {
+            val mp = current
+            val alive = mp?.isProcessAlive() == true
+            val effectiveState = if (state == State.RUNNING && !alive) {
+                State.FAILED
+            } else {
+                state
+            }
+            StatusSnapshot(
+                state = effectiveState,
+                running = alive,
+                pid = mp?.pid,
+                instanceGeneration = mp?.generation ?: 0L,
+                startedAtMs = mp?.startedAtMs,
+                version = cachedVersion,
+                versionString = cachedVersionString,
+                dbPath = dbFile().absolutePath,
+                binaryPath = binary.absolutePath,
+                binaryPresent = binary.isFile,
+                binaryExecutable = binary.isFile && binary.canExecute(),
+                binarySha256 = cachedBinarySha256,
+                lastExitCode = lastExitCode ?: mp?.safeExitCode(),
+                lastExitReason = lastExitReason,
+                lastError = lastError,
+                activeRequestCount = mp?.pendingById?.size ?: 0,
+                stderrTail = mp?.stderrSnapshot() ?: emptyList(),
+            )
         }
-        return StatusSnapshot(
-            state = effectiveState,
-            running = alive,
-            pid = mp?.pid,
-            instanceGeneration = mp?.generation ?: 0L,
-            startedAtMs = mp?.startedAtMs,
-            version = cachedVersion,
-            versionString = cachedVersionString,
-            dbPath = dbFile().absolutePath,
-            binaryPath = binary.absolutePath,
-            binaryPresent = binary.isFile,
-            binaryExecutable = binary.isFile && binary.canExecute(),
-            binarySha256 = cachedBinarySha256,
-            lastExitCode = lastExitCode ?: mp?.safeExitCode(),
-            lastExitReason = lastExitReason,
-            lastError = lastError,
-            activeRequestCount = mp?.pendingById?.size ?: 0,
-            stderrTail = mp?.stderrSnapshot() ?: emptyList(),
-        )
     }
 
     private fun emitStateChanged() {
@@ -349,85 +356,109 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         }
     }
 
+    /**
+     * Serialized via operationLock so concurrent start() or ensureRunning() calls
+     * always reuse the single running/starting Butler process rather than killing
+     * or duplicating it.
+     */
     fun start(): StatusSnapshot {
-        val startedProcess: ManagedProcess
-        synchronized(lifecycleLock) {
+        val result = operationLock.withLock {
+            startLocked()
+        }
+        emitStateChanged()
+        return result
+    }
+
+    private fun startLocked(): StatusSnapshot {
+        val staleToCleanup: ManagedProcess?
+        synchronized(stateLock) {
             val existing = current
             if (existing != null && existing.isProcessAlive() && state == State.RUNNING) {
                 return status()
             }
-
+            staleToCleanup = existing
             if (existing != null) {
-                cleanupProcessLocked(existing, reason = "replaced_dead_instance")
+                current = null
             }
-
+            cachedVersion = null
+            cachedVersionString = null
             state = State.STARTING
             lastError = null
-            emitStateChanged()
-
-            try {
-                val binary = binaryFile()
-                if (!binary.isFile || !binary.canExecute()) {
-                    throw ButlerException(
-                        CODE_UNAVAILABLE,
-                        "Butler executable not available at ${binary.absolutePath} " +
-                            "(build with arm64-v8a libbutler.so and useLegacyPackaging=true)."
-                    )
-                }
-
-                verifyOrHashBinary(binary)
-
-                val root = butlerRootDir()
-                val configHome = File(root, ".config").apply { mkdirs() }
-                val configDir = File(configHome, "itch").apply { mkdirs() }
-                val tmpDir = File(appContext.cacheDir, "butler-tmp").apply { mkdirs() }
-                val dbPath = dbFile().absolutePath
-
-                val args = listOf(
-                    binary.absolutePath,
-                    "daemon",
-                    "--json",
-                    "--transport", "stdio",
-                    "--low-power",
-                    "--dbpath", dbPath,
-                    "--destiny-pid", AndroidProcess.myPid().toString(),
-                )
-
-                val pb = ProcessBuilder(args).apply {
-                    directory(root)
-                    environment()["HOME"] = root.absolutePath
-                    environment()["XDG_CONFIG_HOME"] = configHome.absolutePath
-                    environment()["XDG_CONFIG_PATH"] = configDir.absolutePath
-                    environment()["TMPDIR"] = tmpDir.absolutePath
-                }
-
-                val proc = pb.start()
-                val generation = nextGeneration.getAndIncrement()
-                val pid = extractProcessPid(proc)
-                val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
-                val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
-                val managed = ManagedProcess(
-                    generation = generation,
-                    process = proc,
-                    pid = pid,
-                    writer = writer,
-                    reader = reader,
-                    startedAtMs = System.currentTimeMillis(),
-                )
-
-                startIoThreads(managed)
-                current = managed
-                startedProcess = managed
-            } catch (t: Throwable) {
-                state = State.FAILED
-                lastError = t.message ?: t::class.java.simpleName
-                emitStateChanged()
-                if (t is ButlerException) throw t
-                throw ButlerException(CODE_UNAVAILABLE, "Failed to start Butler daemon: ${lastError}", cause = t)
-            }
         }
 
-        // Probe real Version.Get to verify the stdio JSON-RPC daemon is responsive.
+        if (staleToCleanup != null) {
+            cleanupProcess(staleToCleanup, reason = "replaced_dead_instance")
+        }
+        emitStateChanged()
+
+        val startedProcess: ManagedProcess
+        try {
+            val binary = binaryFile()
+            if (!binary.isFile || !binary.canExecute()) {
+                throw ButlerException(
+                    CODE_UNAVAILABLE,
+                    "Butler executable not available at ${binary.absolutePath} " +
+                        "(build with arm64-v8a libbutler.so and useLegacyPackaging=true)."
+                )
+            }
+
+            verifyOrHashBinary(binary)
+
+            val root = butlerRootDir()
+            val configHome = File(root, ".config").apply { mkdirs() }
+            val configDir = File(configHome, "itch").apply { mkdirs() }
+            val tmpDir = File(appContext.cacheDir, "butler-tmp").apply { mkdirs() }
+            val dbPath = dbFile().absolutePath
+
+            val args = listOf(
+                binary.absolutePath,
+                "daemon",
+                "--json",
+                "--transport", "stdio",
+                "--low-power",
+                "--dbpath", dbPath,
+                "--destiny-pid", AndroidProcess.myPid().toString(),
+            )
+
+            val pb = ProcessBuilder(args).apply {
+                directory(root)
+                environment()["HOME"] = root.absolutePath
+                environment()["XDG_CONFIG_HOME"] = configHome.absolutePath
+                environment()["XDG_CONFIG_PATH"] = configDir.absolutePath
+                environment()["TMPDIR"] = tmpDir.absolutePath
+            }
+
+            val proc = pb.start()
+            val generation = nextGeneration.getAndIncrement()
+            val pid = extractProcessPid(proc)
+            val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+            val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
+            val managed = ManagedProcess(
+                generation = generation,
+                process = proc,
+                pid = pid,
+                writer = writer,
+                reader = reader,
+                startedAtMs = System.currentTimeMillis(),
+            )
+
+            synchronized(stateLock) {
+                current = managed
+            }
+            startIoThreads(managed)
+            startedProcess = managed
+        } catch (t: Throwable) {
+            synchronized(stateLock) {
+                state = State.FAILED
+                lastError = t.message ?: t::class.java.simpleName
+            }
+            emitStateChanged()
+            if (t is ButlerException) throw t
+            throw ButlerException(CODE_UNAVAILABLE, "Failed to start Butler daemon: $lastError", cause = t)
+        }
+
+        // Probe real Version.Get while still holding operationLock (never stateLock)
+        // so no concurrent start() or stop() can tear down the starting instance.
         try {
             val res = callInternal(
                 managed = startedProcess,
@@ -441,13 +472,16 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
                 ?: throw ButlerException(CODE_UNAVAILABLE, "Version.Get returned empty version.")
             val versionString = versionObj.optString("versionString").ifEmpty { version }
 
-            synchronized(lifecycleLock) {
+            synchronized(stateLock) {
                 if (current === startedProcess && startedProcess.isProcessAlive()) {
                     cachedVersion = version
                     cachedVersionString = versionString
                     state = State.RUNNING
                     lastError = null
-                    Log.i(TAG, "Butler started (gen=${startedProcess.generation}, pid=${startedProcess.pid}, version=$versionString)")
+                    Log.i(
+                        TAG,
+                        "Butler started (gen=${startedProcess.generation}, pid=${startedProcess.pid}, version=$versionString)"
+                    )
                 } else {
                     throw ButlerException(
                         CODE_UNAVAILABLE,
@@ -455,16 +489,18 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
                     )
                 }
             }
-            emitStateChanged()
             return status()
         } catch (t: Throwable) {
-            synchronized(lifecycleLock) {
+            synchronized(stateLock) {
                 if (current === startedProcess) {
-                    cleanupProcessLocked(startedProcess, reason = "startup_probe_failed")
+                    current = null
+                    cachedVersion = null
+                    cachedVersionString = null
                     state = State.FAILED
                     lastError = t.message ?: t::class.java.simpleName
                 }
             }
+            cleanupProcess(startedProcess, reason = "startup_probe_failed")
             emitStateChanged()
             if (t is ButlerException) throw t
             throw ButlerException(CODE_UNAVAILABLE, "Butler startup probe failed: ${t.message}", cause = t)
@@ -472,17 +508,26 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
     }
 
     fun stop(): StatusSnapshot {
-        val target: ManagedProcess = synchronized(lifecycleLock) {
+        val result = operationLock.withLock {
+            stopLocked()
+        }
+        emitStateChanged()
+        return result
+    }
+
+    private fun stopLocked(): StatusSnapshot {
+        val target: ManagedProcess = synchronized(stateLock) {
             val existing = current ?: run {
+                cachedVersion = null
+                cachedVersionString = null
                 state = State.STOPPED
-                emitStateChanged()
                 return status()
             }
             state = State.STOPPING
             existing.stopRequested = true
-            emitStateChanged()
             existing
         }
+        emitStateChanged()
 
         if (target.isProcessAlive()) {
             try {
@@ -500,46 +545,70 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
             val exitedGracefully = target.process.waitFor(DEFAULT_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             if (exitedGracefully) {
                 val exit = target.safeExitCode()
-                synchronized(lifecycleLock) {
+                synchronized(stateLock) {
                     lastExitCode = exit
                     lastExitReason = if (exit == 0) "graceful_shutdown" else "shutdown_nonzero_exit"
                 }
             } else {
                 val wasAliveBeforeKill = target.isProcessAlive()
                 val killStartNs = System.nanoTime()
-                target.process.destroyForcibly()
+                if (wasAliveBeforeKill) {
+                    target.process.destroyForcibly()
+                }
                 target.process.waitFor(5_000L, TimeUnit.MILLISECONDS)
                 val killElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - killStartNs)
                 val exit = target.safeExitCode()
-                synchronized(lifecycleLock) {
+                val reason = when {
+                    !wasAliveBeforeKill -> "exited_before_forced_kill"
+                    exit != null && exit != 0 -> "forced_kill_after_shutdown_timeout"
+                    else -> "forced_kill_zero_exit_anomaly"
+                }
+                synchronized(stateLock) {
                     lastExitCode = exit
-                    lastExitReason = when {
-                        !wasAliveBeforeKill -> "exited_before_forced_kill"
-                        exit != null && exit != 0 -> "forced_kill_after_shutdown_timeout"
-                        else -> "forced_kill_zero_exit_anomaly"
-                    }
+                    lastExitReason = reason
                 }
                 Log.w(
                     TAG,
                     "Forced kill on Butler (gen=${target.generation}, pid=${target.pid}, " +
-                        "wasAliveBeforeKill=$wasAliveBeforeKill, elapsedMs=$killElapsedMs, exitCode=$exit)"
+                        "wasAliveBeforeKill=$wasAliveBeforeKill, elapsedMs=$killElapsedMs, exitCode=$exit, reason=$reason)"
                 )
+            }
+        } else {
+            val exit = target.safeExitCode()
+            synchronized(stateLock) {
+                if (lastExitCode == null && exit != null) {
+                    lastExitCode = exit
+                }
+                if (lastExitReason == null) {
+                    lastExitReason = "already_exited_before_stop"
+                }
             }
         }
 
-        synchronized(lifecycleLock) {
+        val reasonSnapshot = synchronized(stateLock) {
             if (current === target) {
-                cleanupProcessLocked(target, reason = lastExitReason ?: "stopped")
-                state = State.STOPPED
+                current = null
             }
+            cachedVersion = null
+            cachedVersionString = null
+            state = State.STOPPED
+            lastExitReason ?: "stopped"
         }
-        emitStateChanged()
+        cleanupProcess(target, reason = reasonSnapshot)
         return status()
     }
 
+    /**
+     * Atomically stops and restarts Butler under operationLock so no concurrent
+     * start()/ensureRunning() call can interleave between stop and start.
+     */
     fun restart(): StatusSnapshot {
-        stop()
-        return start()
+        val result = operationLock.withLock {
+            stopLocked()
+            startLocked()
+        }
+        emitStateChanged()
+        return result
     }
 
     fun healthCheck(timeoutMs: Long = 5_000L): HealthCheckResult {
@@ -557,8 +626,12 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         val version = obj?.optString("version")?.takeIf { it.isNotEmpty() }
         val versionString = obj?.optString("versionString")?.ifEmpty { version }
         if (version != null) {
-            cachedVersion = version
-            cachedVersionString = versionString
+            synchronized(stateLock) {
+                if (current === managed) {
+                    cachedVersion = version
+                    cachedVersionString = versionString
+                }
+            }
         }
         return HealthCheckResult(
             ok = version != null && managed.isProcessAlive(),
@@ -598,13 +671,25 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
     }
 
     private fun ensureRunning(): ManagedProcess {
-        val existing = current
-        if (existing != null && existing.isProcessAlive() && state == State.RUNNING) {
-            return existing
+        synchronized(stateLock) {
+            val existing = current
+            if (existing != null && existing.isProcessAlive() && state == State.RUNNING) {
+                return existing
+            }
         }
-        start()
-        return current?.takeIf { it.isProcessAlive() }
-            ?: throw ButlerException(CODE_UNAVAILABLE, lastError ?: "Butler daemon is not running.")
+        operationLock.withLock {
+            synchronized(stateLock) {
+                val existing = current
+                if (existing != null && existing.isProcessAlive() && state == State.RUNNING) {
+                    return existing
+                }
+            }
+            startLocked()
+            emitStateChanged()
+            return synchronized(stateLock) {
+                current?.takeIf { it.isProcessAlive() }
+            } ?: throw ButlerException(CODE_UNAVAILABLE, lastError ?: "Butler daemon is not running.")
+        }
     }
 
     private fun callInternal(
@@ -664,20 +749,17 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pending.startedAtNs)
             RpcCallResult(id = id, method = method, result = result, elapsedMs = elapsedMs)
         } catch (_: TimeoutException) {
-            removePending(managed, pending)
             throw ButlerException(
                 CODE_TIMEOUT,
                 "Butler RPC \"$method\" timed out after ${timeoutMs}ms " +
                     "(pid=${managed.pid}, exitCode=${managed.safeExitCode()}, stderrTail=${managed.stderrSnapshot()})."
             )
         } catch (_: CancellationException) {
-            removePending(managed, pending)
             throw ButlerException(
                 CODE_CANCELLED,
                 "Butler RPC \"$method\" was cancelled."
             )
         } catch (ex: ExecutionException) {
-            removePending(managed, pending)
             val cause = ex.cause
             if (cause is ButlerException) throw cause
             throw ButlerException(
@@ -729,10 +811,12 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
                 val detail = "$failureMessage (gen=${managed.generation}, pid=${managed.pid}, exitCode=$exit, stderrTail=${managed.stderrSnapshot()})"
                 failAllPending(managed, CODE_UNAVAILABLE, detail)
                 var notifyState = false
-                synchronized(lifecycleLock) {
+                synchronized(stateLock) {
                     if (current === managed) {
                         lastExitCode = exit
                         lastExitReason = reason
+                        cachedVersion = null
+                        cachedVersionString = null
                         if (!managed.stopRequested) {
                             state = State.FAILED
                             lastError = detail
@@ -780,7 +864,6 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         val hasId = msg.has("id") && !msg.isNull("id")
         val hasMethod = msg.has("method") && !msg.isNull("method")
 
-        // Server-initiated notification (no id, has method)
         if (!hasId && hasMethod) {
             val method = msg.optString("method")
             val paramsJson = if (msg.has("params") && !msg.isNull("params")) {
@@ -792,7 +875,6 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
             return
         }
 
-        // Reverse request from Butler (has id AND method) — reject explicitly so daemon never deadlocks
         if (hasId && hasMethod) {
             val reverseId = msg.optLong("id", Long.MIN_VALUE)
             val method = msg.optString("method")
@@ -818,7 +900,6 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
             return
         }
 
-        // Standard response to a renderer/manager RPC request
         if (hasId && (msg.has("result") || msg.has("error"))) {
             val id = msg.optLong("id", Long.MIN_VALUE)
             val pending = managed.pendingById.remove(id) ?: return
@@ -864,11 +945,15 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         }
     }
 
-    private fun cleanupProcessLocked(managed: ManagedProcess, reason: String) {
+    /**
+     * Safe teardown ordering: fail pending RPCs -> terminate & wait for child
+     * process -> close streams (never blocks on a stalled pipe writer) -> join IO threads.
+     * Never called while holding stateLock.
+     */
+    private fun cleanupProcess(managed: ManagedProcess, reason: String) {
         if (managed.closed) return
         managed.closed = true
         failAllPending(managed, CODE_UNAVAILABLE, "Butler daemon stopped ($reason).")
-        managed.closeStreams()
         if (managed.isProcessAlive()) {
             managed.process.destroyForcibly()
             try {
@@ -877,13 +962,16 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
                 Thread.currentThread().interrupt()
             }
         }
+        managed.closeStreams()
         try {
             managed.stderrThread?.join(1_000L)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        if (current === managed) {
-            current = null
+        try {
+            managed.stdoutThread?.join(1_000L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 }
