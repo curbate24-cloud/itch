@@ -287,6 +287,38 @@ function registerNavigationReactors(watcher: Watcher) {
 
 function registerUnsupportedNativeReactors(watcher: Watcher) {
   watcher.on(actions.retrySetup, async (store) => {
+    if (isAndroidNative()) {
+      try {
+        const status = await androidBridge.butlerRestart();
+        const versionInfo = await androidBridge.butlerdCall<{
+          version: string;
+          versionString: string;
+        }>("Version.Get", {});
+        store.dispatch(
+          actions.setupStatus({
+            icon: "check",
+            message: versionInfo?.versionString || status.versionString || "",
+          })
+        );
+        store.dispatch(actions.setupDone({}));
+      } catch (err: any) {
+        const message =
+          err?.message || "Failed to restart bundled Android Butler daemon.";
+        store.dispatch(
+          actions.setupStatus({
+            icon: "error",
+            message,
+            rawError: {
+              message,
+              stack: err?.stack,
+            },
+            log: message,
+          })
+        );
+        store.dispatch(actions.statusMessage({ message }));
+      }
+      return;
+    }
     const err = new ButlerUnavailableError("setup");
     store.dispatch(
       actions.setupStatus({

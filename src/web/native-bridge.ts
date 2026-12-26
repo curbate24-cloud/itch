@@ -1,8 +1,19 @@
-import { Capacitor, registerPlugin } from "@capacitor/core";
+import {
+  Capacitor,
+  PluginListenerHandle,
+  registerPlugin,
+} from "@capacitor/core";
 import type { PathKind, SysinfoReport } from "common/ipc-types";
 import { deserializeNativeError } from "web/errors";
 
 export type NativeCapabilityStatus = "implemented" | "deferred" | "unsupported";
+
+export type ButlerDaemonState =
+  | "stopped"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "failed";
 
 export interface NativePlatformInfo {
   platform: "android";
@@ -11,6 +22,51 @@ export interface NativePlatformInfo {
   sdkInt: number;
   release: string;
   primaryAbi: string;
+}
+
+export interface ButlerStatus {
+  state: ButlerDaemonState;
+  running: boolean;
+  pid: number | null;
+  instanceGeneration: number;
+  startedAtMs: number | null;
+  version: string | null;
+  versionString: string | null;
+  dbPath: string;
+  binaryPath: string;
+  binaryPresent: boolean;
+  binaryExecutable: boolean;
+  binarySha256: string | null;
+  lastExitCode: number | null;
+  lastExitReason: string | null;
+  lastError: string | null;
+  activeRequestCount: number;
+  stderrTail: string[];
+}
+
+export interface ButlerHealthCheckResult {
+  ok: boolean;
+  latencyMs: number;
+  version: string | null;
+  versionString: string | null;
+  status: ButlerStatus;
+}
+
+export interface ButlerNotificationEvent {
+  method: string;
+  params: unknown;
+}
+
+export interface ButlerCallOptions {
+  requestId?: string;
+  timeoutMs?: number;
+}
+
+export interface ButlerRpcResponse<T = unknown> {
+  id: number;
+  method: string;
+  elapsedMs: number;
+  result: T;
 }
 
 export interface NativeCapabilitiesMap {
@@ -22,6 +78,7 @@ export interface NativeCapabilitiesMap {
   showOpenDialog: NativeCapabilityStatus;
   pathKind: NativeCapabilityStatus;
   butlerdCall: NativeCapabilityStatus;
+  butlerLifecycle: NativeCapabilityStatus;
   getPathForFile: NativeCapabilityStatus;
   getGPUFeatureStatus: NativeCapabilityStatus;
   legacyMarketPath: NativeCapabilityStatus;
@@ -38,7 +95,30 @@ interface ItchNativeBridgePlugin {
   readAppLog(): Promise<{ content: string }>;
   showOpenDialog(): Promise<{ filePaths: string[] }>;
   pathKind(options: { path: string }): Promise<{ kind: PathKind }>;
-  butlerdCall(options: { method: string }): Promise<never>;
+  butlerStart(): Promise<ButlerStatus>;
+  butlerStop(): Promise<ButlerStatus>;
+  butlerRestart(): Promise<ButlerStatus>;
+  butlerStatus(): Promise<ButlerStatus>;
+  butlerHealthCheck(options?: {
+    timeoutMs?: number;
+  }): Promise<ButlerHealthCheckResult>;
+  butlerCancel(options: {
+    requestId: string;
+  }): Promise<{ cancelled: boolean; requestId: string }>;
+  butlerdCall<T = unknown>(options: {
+    method: string;
+    params?: Record<string, unknown>;
+    requestId?: string;
+    timeoutMs?: number;
+  }): Promise<ButlerRpcResponse<T>>;
+  addListener(
+    eventName: "butlerNotification",
+    listenerFunc: (event: ButlerNotificationEvent) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "butlerStateChanged",
+    listenerFunc: (status: ButlerStatus) => void
+  ): Promise<PluginListenerHandle>;
   getPathForFile(): Promise<never>;
   getGPUFeatureStatus(): Promise<never>;
   legacyMarketPath(): Promise<never>;
@@ -111,12 +191,58 @@ export const androidBridge = {
     return res.kind;
   },
 
-  butlerdCall: (method: string): Promise<never> =>
-    callNative(
-      `butlerd.${method}`,
-      () => nativePlugin.butlerdCall({ method }),
-      method
+  butlerStart: () =>
+    callNative("butler.start", () => nativePlugin.butlerStart()),
+
+  butlerStop: () =>
+    callNative("butler.stop", () => nativePlugin.butlerStop()),
+
+  butlerRestart: () =>
+    callNative("butler.restart", () => nativePlugin.butlerRestart()),
+
+  butlerStatus: () =>
+    callNative("butler.status", () => nativePlugin.butlerStatus()),
+
+  butlerHealthCheck: (timeoutMs?: number) =>
+    callNative("butler.healthCheck", () =>
+      nativePlugin.butlerHealthCheck(
+        timeoutMs !== undefined ? { timeoutMs } : undefined
+      )
     ),
+
+  butlerCancel: (requestId: string) =>
+    callNative("butler.cancel", () =>
+      nativePlugin.butlerCancel({ requestId })
+    ),
+
+  butlerdCall: async <T = any>(
+    method: string,
+    params?: Record<string, unknown>,
+    options?: ButlerCallOptions
+  ): Promise<T> => {
+    const res = await callNative(
+      `butlerd.${method}`,
+      () =>
+        nativePlugin.butlerdCall<T>({
+          method,
+          params: params ?? {},
+          requestId: options?.requestId,
+          timeoutMs: options?.timeoutMs,
+        }),
+      method
+    );
+    return res.result;
+  },
+
+  addButlerNotificationListener: (
+    listener: (event: ButlerNotificationEvent) => void
+  ): Promise<PluginListenerHandle> =>
+    nativePlugin.addListener("butlerNotification", listener),
+
+  addButlerStateListener: (
+    listener: (status: ButlerStatus) => void
+  ): Promise<PluginListenerHandle> =>
+    nativePlugin.addListener("butlerStateChanged", listener),
 
   getGPUFeatureStatus: (): Promise<never> =>
     callNative("electron.getGPUFeatureStatus", () =>

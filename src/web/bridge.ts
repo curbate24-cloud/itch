@@ -156,13 +156,73 @@ export const sysinfo = {
 export const butlerd = {
   rcall: async (
     _s: Store,
-    _l: Logger,
+    logger: Logger,
     requestMessage: string,
-    _p: any,
-    _ms?: Message[]
+    params: any,
+    messages?: Message[]
   ): Promise<any> => {
     if (isAndroidNative()) {
-      return androidBridge.butlerdCall(requestMessage);
+      const notificationHandlers = (messages ?? []).filter(
+        (m): m is Extract<Message, { type: "ON_NOTIFICATION" }> =>
+          m.type === "ON_NOTIFICATION"
+      );
+      const logHook = (messages ?? []).find(
+        (m): m is Extract<Message, { type: "HOOK_LOGGING" }> =>
+          m.type === "HOOK_LOGGING"
+      );
+      const hasReverseRequests = (messages ?? []).some(
+        (m) => m.type === "ON_REQUEST"
+      );
+      if (hasReverseRequests) {
+        logger.warn(
+          `Reverse requests registered for "${requestMessage}" are not supported on Android yet.`
+        );
+      }
+
+      let listenerHandle: { remove: () => Promise<void> } | null = null;
+      if (notificationHandlers.length > 0 || logHook) {
+        listenerHandle = await androidBridge.addButlerNotificationListener(
+          (event) => {
+            if (logHook && event.method === "Log") {
+              const logParams = event.params as {
+                level?: string;
+                message?: string;
+              };
+              const msg = logParams?.message ?? "";
+              if (logParams?.level === "error") {
+                logHook.logger.error(msg);
+              } else if (logParams?.level === "warning") {
+                logHook.logger.warn(msg);
+              } else {
+                logHook.logger.info(msg);
+              }
+            }
+            for (const handler of notificationHandlers) {
+              if (handler.messageName === event.method) {
+                try {
+                  handler.callback(event.params);
+                } catch (err) {
+                  logger.warn(
+                    `Notification callback failed for "${event.method}": ${err}`
+                  );
+                }
+              }
+            }
+          }
+        );
+      }
+
+      try {
+        const safeParams =
+          params && typeof params === "object" && !Array.isArray(params)
+            ? (params as Record<string, unknown>)
+            : {};
+        return await androidBridge.butlerdCall(requestMessage, safeParams);
+      } finally {
+        if (listenerHandle) {
+          listenerHandle.remove().catch(() => {});
+        }
+      }
     }
     throw new ButlerUnavailableError(requestMessage);
   },

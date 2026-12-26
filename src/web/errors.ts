@@ -3,6 +3,9 @@ export type NativeBridgeErrorCode =
   | "UNSUPPORTED_ON_PLATFORM"
   | "NOT_IMPLEMENTED"
   | "BUTLER_UNAVAILABLE"
+  | "BUTLER_TIMEOUT"
+  | "BUTLER_CANCELLED"
+  | "BUTLER_RPC_ERROR"
   | "INVALID_URL"
   | "NO_ACTIVITY_HANDLER"
   | "IO_ERROR";
@@ -71,11 +74,37 @@ export class NativeBridgeError extends Error {
   }
 }
 
+/**
+ * Typed error representing a JSON-RPC error returned by the live Butler daemon.
+ */
+export class ButlerRpcError extends Error {
+  readonly code: NativeBridgeErrorCode = "BUTLER_RPC_ERROR";
+  readonly method: string;
+  readonly rpcCode: number;
+  readonly data?: unknown;
+
+  constructor(
+    method: string,
+    rpcCode: number,
+    message: string,
+    data?: unknown
+  ) {
+    super(message);
+    this.name = "ButlerRpcError";
+    this.method = method;
+    this.rpcCode = rpcCode;
+    this.data = data;
+  }
+}
+
 const KNOWN_CODES = new Set<NativeBridgeErrorCode>([
   "UNSUPPORTED_IN_BROWSER",
   "UNSUPPORTED_ON_PLATFORM",
   "NOT_IMPLEMENTED",
   "BUTLER_UNAVAILABLE",
+  "BUTLER_TIMEOUT",
+  "BUTLER_CANCELLED",
+  "BUTLER_RPC_ERROR",
   "INVALID_URL",
   "NO_ACTIVITY_HANDLER",
   "IO_ERROR",
@@ -94,6 +123,7 @@ export function deserializeNativeError(
   if (
     err instanceof NativeBridgeError ||
     err instanceof ButlerUnavailableError ||
+    err instanceof ButlerRpcError ||
     err instanceof UnsupportedInBrowserError
   ) {
     return err;
@@ -102,7 +132,13 @@ export function deserializeNativeError(
   const raw = err as {
     code?: unknown;
     message?: unknown;
-    data?: { code?: unknown; capability?: unknown; message?: unknown };
+    data?: {
+      code?: unknown;
+      capability?: unknown;
+      message?: unknown;
+      rpcCode?: unknown;
+      data?: unknown;
+    };
   };
 
   const rawCode =
@@ -133,6 +169,25 @@ export function deserializeNativeError(
     return new ButlerUnavailableError(
       fallbackButlerMethod || capability.replace(/^butlerd\./, ""),
       message
+    );
+  }
+
+  if (code === "BUTLER_RPC_ERROR") {
+    const rpcCode =
+      typeof raw?.data?.rpcCode === "number" ? raw.data.rpcCode : -1;
+    let parsedData: unknown = raw?.data?.data;
+    if (typeof parsedData === "string") {
+      try {
+        parsedData = JSON.parse(parsedData);
+      } catch {
+        // Keep raw string.
+      }
+    }
+    return new ButlerRpcError(
+      fallbackButlerMethod || capability.replace(/^butlerd\./, ""),
+      rpcCode,
+      message,
+      parsedData
     );
   }
 

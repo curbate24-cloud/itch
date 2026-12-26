@@ -40,7 +40,7 @@ class ItchNativeBridgePlugin : Plugin() {
         const val MAX_URL_LENGTH = 2048
     }
 
-    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+    private val executor: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "itch-native-bridge").apply {
             isDaemon = true
         }
@@ -49,8 +49,65 @@ class ItchNativeBridgePlugin : Plugin() {
     @Volatile
     private var destroyed = false
 
+    private var butlerListenerToken: Int? = null
+    private lateinit var butlerManager: ButlerProcessManager
+
+    override fun load() {
+        super.load()
+        butlerManager = ButlerProcessManager.getInstance(context)
+        butlerListenerToken = butlerManager.addListener(object : ButlerProcessManager.EventListener {
+            override fun onStateChanged(status: ButlerProcessManager.StatusSnapshot) {
+                if (destroyed) return
+                val payload = JSObject.fromJSONObject(status.toJson())
+                notifyListeners("butlerStateChanged", payload)
+            }
+
+            override fun onNotification(method: String, paramsJson: String?) {
+                if (destroyed) return
+                val payload = JSObject().apply {
+                    put("method", method)
+                    if (paramsJson != null) {
+                        try {
+                            put("params", org.json.JSONObject(paramsJson))
+                        } catch (_: Exception) {
+                            put("params", paramsJson)
+                        }
+                    } else {
+                        put("params", org.json.JSONObject.NULL)
+                    }
+                }
+                notifyListeners("butlerNotification", payload)
+            }
+        })
+    }
+
     override fun handleOnDestroy() {
         destroyed = true
+        butlerListenerToken?.let { token ->
+            if (::butlerManager.isInitialized) {
+                butlerManager.removeListener(token)
+            }
+        }
+        butlerListenerToken = null
+
+        // Preserve the single shared Butler daemon across Activity recreation
+        // (orientation/locale/config changes). Stop only when the Activity is
+        // genuinely finishing.
+        val changingConfig = activity?.isChangingConfigurations == true
+        val finishing = activity?.isFinishing == true
+        if (!changingConfig && finishing && ::butlerManager.isInitialized) {
+            Thread({
+                try {
+                    butlerManager.stop()
+                } catch (_: Throwable) {
+                    // Best-effort cleanup on app exit.
+                }
+            }, "butler-shutdown").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
         executor.shutdownNow()
         super.handleOnDestroy()
     }
@@ -143,7 +200,8 @@ class ItchNativeBridgePlugin : Plugin() {
             put("readAppLog", "deferred")
             put("showOpenDialog", "deferred")
             put("pathKind", "deferred")
-            put("butlerdCall", "deferred")
+            put("butlerdCall", "implemented")
+            put("butlerLifecycle", "implemented")
             put("getPathForFile", "unsupported")
             put("getGPUFeatureStatus", "unsupported")
             put("legacyMarketPath", "unsupported")
@@ -368,15 +426,141 @@ class ItchNativeBridgePlugin : Plugin() {
         )
     }
 
+    private fun rejectButlerException(
+        call: PluginCall,
+        capability: String,
+        ex: ButlerProcessManager.ButlerException
+    ) {
+        val data = JSObject().apply {
+            put("code", ex.code)
+            put("capability", capability)
+            put("message", ex.message ?: "Butler error in $capability.")
+            if (ex.rpcCode != null) {
+                put("rpcCode", ex.rpcCode)
+            }
+            if (ex.dataJson != null) {
+                put("data", ex.dataJson)
+            }
+        }
+        call.reject(ex.message ?: "Butler error in $capability.", ex.code, data)
+    }
+
+    @PluginMethod
+    fun butlerStart(call: PluginCall) {
+        runInBackground(call, "butler.start") {
+            try {
+                val status = butlerManager.start()
+                call.resolve(JSObject.fromJSONObject(status.toJson()))
+            } catch (ex: ButlerProcessManager.ButlerException) {
+                rejectButlerException(call, "butler.start", ex)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun butlerStop(call: PluginCall) {
+        runInBackground(call, "butler.stop") {
+            val status = butlerManager.stop()
+            call.resolve(JSObject.fromJSONObject(status.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun butlerRestart(call: PluginCall) {
+        runInBackground(call, "butler.restart") {
+            try {
+                val status = butlerManager.restart()
+                call.resolve(JSObject.fromJSONObject(status.toJson()))
+            } catch (ex: ButlerProcessManager.ButlerException) {
+                rejectButlerException(call, "butler.restart", ex)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun butlerStatus(call: PluginCall) {
+        runInBackground(call, "butler.status") {
+            call.resolve(JSObject.fromJSONObject(butlerManager.status().toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun butlerHealthCheck(call: PluginCall) {
+        val timeoutMs = call.getInt("timeoutMs")?.toLong() ?: 5_000L
+        runInBackground(call, "butler.healthCheck") {
+            try {
+                val health = butlerManager.healthCheck(timeoutMs)
+                val payload = JSObject().apply {
+                    put("ok", health.ok)
+                    put("latencyMs", health.latencyMs)
+                    put("version", health.version ?: org.json.JSONObject.NULL)
+                    put("versionString", health.versionString ?: org.json.JSONObject.NULL)
+                    put("status", JSObject.fromJSONObject(health.status.toJson()))
+                }
+                call.resolve(payload)
+            } catch (ex: ButlerProcessManager.ButlerException) {
+                rejectButlerException(call, "butler.healthCheck", ex)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun butlerCancel(call: PluginCall) {
+        val requestId = call.getString("requestId")?.trim().orEmpty()
+        if (requestId.isEmpty()) {
+            rejectTyped(
+                call,
+                CODE_IO_ERROR,
+                "butler.cancel",
+                "Missing requestId for butlerCancel."
+            )
+            return
+        }
+        val cancelled = butlerManager.cancelRequest(requestId)
+        call.resolve(JSObject().put("cancelled", cancelled).put("requestId", requestId))
+    }
+
     @PluginMethod
     fun butlerdCall(call: PluginCall) {
-        val method = call.getString("method")?.trim().orEmpty().ifEmpty { "unknown" }
-        rejectTyped(
-            call,
-            CODE_BUTLER_UNAVAILABLE,
-            "butlerd.$method",
-            "Butler daemon is not connected; cannot call \"$method\" on Android yet (deferred past Phase 3A)."
-        )
+        val method = call.getString("method")?.trim().orEmpty()
+        if (method.isEmpty()) {
+            rejectTyped(
+                call,
+                CODE_IO_ERROR,
+                "butlerd.unknown",
+                "Missing RPC method name for butlerdCall."
+            )
+            return
+        }
+        val params = call.getObject("params") ?: JSObject()
+        val requestId = call.getString("requestId")?.trim()?.takeIf { it.isNotEmpty() }
+        val timeoutMs = call.getInt("timeoutMs")?.toLong()
+            ?: ButlerProcessManager.DEFAULT_RPC_TIMEOUT_MS
+        val capability = "butlerd.$method"
+
+        runInBackground(call, capability) {
+            try {
+                val outcome = butlerManager.call(
+                    method = method,
+                    params = params,
+                    clientRequestId = requestId,
+                    timeoutMs = timeoutMs,
+                )
+                val payload = JSObject().apply {
+                    put("id", outcome.id)
+                    put("method", outcome.method)
+                    put("elapsedMs", outcome.elapsedMs)
+                    when (val raw = outcome.result) {
+                        null -> put("result", org.json.JSONObject.NULL)
+                        is org.json.JSONObject -> put("result", JSObject.fromJSONObject(raw))
+                        else -> put("result", raw)
+                    }
+                }
+                call.resolve(payload)
+            } catch (ex: ButlerProcessManager.ButlerException) {
+                rejectButlerException(call, capability, ex)
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

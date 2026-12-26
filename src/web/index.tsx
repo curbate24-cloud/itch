@@ -33,6 +33,7 @@ import store from "web/store";
 import { loadInitialLocales } from "web/reactors";
 import { itchPlatform } from "web/platform";
 import { ButlerUnavailableError } from "web/errors";
+import { androidBridge, isAndroidNative } from "web/native-bridge";
 import { configureNativeShell, hideNativeSplash } from "web/native-shell";
 
 declare const __APP_VERSION__: string;
@@ -109,21 +110,52 @@ async function start() {
   // Load real upstream locale files (locales.json + en.json + browser lang).
   await loadInitialLocales(store, rendererLogger);
 
-  // Report honestly that Butler is not yet connected in this standalone build.
-  const butlerError = new ButlerUnavailableError("setup");
-  store.dispatch(
-    actions.setupStatus({
-      icon: "error",
-      message: butlerError.message,
-      rawError: {
+  if (isAndroidNative()) {
+    try {
+      const status = await androidBridge.butlerStart();
+      const versionInfo = await androidBridge.butlerdCall<{
+        version: string;
+        versionString: string;
+      }>("Version.Get", {});
+      store.dispatch(
+        actions.setupStatus({
+          icon: "check",
+          message: versionInfo?.versionString || status.versionString || "",
+        })
+      );
+      store.dispatch(actions.setupDone({}));
+    } catch (err: any) {
+      const message =
+        err?.message || "Failed to start bundled Android Butler daemon.";
+      store.dispatch(
+        actions.setupStatus({
+          icon: "error",
+          message,
+          rawError: {
+            message,
+            stack: err?.stack,
+          },
+          log: message,
+        })
+      );
+    }
+  } else {
+    // Report honestly that Butler is not connected in the standalone browser build.
+    const butlerError = new ButlerUnavailableError("setup");
+    store.dispatch(
+      actions.setupStatus({
+        icon: "error",
         message: butlerError.message,
-        stack: butlerError.stack,
-      },
-      log: isAndroid
-        ? "Android ButlerService native bridge is not attached yet (Phase 3)."
-        : "Standalone browser build running without Electron or Butler daemon.",
-    })
-  );
+        rawError: {
+          message: butlerError.message,
+          stack: butlerError.stack,
+        },
+        log: isAndroid
+          ? "Android Butler daemon is unavailable in this environment."
+          : "Standalone browser build running without Electron or Butler daemon.",
+      })
+    );
+  }
 
   // Disable in-app browser preference by default because <webview> is
   // Electron-only and replaced by DisabledBrowser in this build.

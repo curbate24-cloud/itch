@@ -1,0 +1,890 @@
+package io.itch.unofficial.app
+
+import android.content.Context
+import android.os.Process as AndroidProcess
+import android.util.Log
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.Closeable
+import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.security.MessageDigest
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Manages a single persistent official itchio/butler daemon process per Android
+ * application process.
+ *
+ * Uses newline-delimited JSON-RPC 2.0 over stdio (--transport stdio --low-power),
+ * matching Butler's upstream rwctransport framing and the verified Phase 3C POC.
+ *
+ * Key guarantees:
+ * - Launched exclusively from applicationInfo.nativeLibraryDir/libbutler.so
+ *   via ProcessBuilder (never System.loadLibrary()).
+ * - All writable state (DB, config, HOME, TMPDIR) lives inside app-private storage.
+ * - One shared Process instance across concurrent renderer RPC calls and
+ *   Activity recreations/backgrounding.
+ * - Explicit state machine, 64-bit RPC IDs, bounded timeouts, local cancellation,
+ *   EOF/unexpected-exit detection, notification forwarding, and safe restart.
+ */
+class ButlerProcessManager private constructor(private val appContext: Context) {
+
+    enum class State(val wireValue: String) {
+        STOPPED("stopped"),
+        STARTING("starting"),
+        RUNNING("running"),
+        STOPPING("stopping"),
+        FAILED("failed"),
+    }
+
+    interface EventListener {
+        fun onStateChanged(status: StatusSnapshot)
+        fun onNotification(method: String, paramsJson: String?)
+    }
+
+    data class StatusSnapshot(
+        val state: State,
+        val running: Boolean,
+        val pid: Int?,
+        val instanceGeneration: Long,
+        val startedAtMs: Long?,
+        val version: String?,
+        val versionString: String?,
+        val dbPath: String,
+        val binaryPath: String,
+        val binaryPresent: Boolean,
+        val binaryExecutable: Boolean,
+        val binarySha256: String?,
+        val lastExitCode: Int?,
+        val lastExitReason: String?,
+        val lastError: String?,
+        val activeRequestCount: Int,
+        val stderrTail: List<String>,
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("state", state.wireValue)
+            .put("running", running)
+            .put("pid", pid ?: JSONObject.NULL)
+            .put("instanceGeneration", instanceGeneration)
+            .put("startedAtMs", startedAtMs ?: JSONObject.NULL)
+            .put("version", version ?: JSONObject.NULL)
+            .put("versionString", versionString ?: JSONObject.NULL)
+            .put("dbPath", dbPath)
+            .put("binaryPath", binaryPath)
+            .put("binaryPresent", binaryPresent)
+            .put("binaryExecutable", binaryExecutable)
+            .put("binarySha256", binarySha256 ?: JSONObject.NULL)
+            .put("lastExitCode", lastExitCode ?: JSONObject.NULL)
+            .put("lastExitReason", lastExitReason ?: JSONObject.NULL)
+            .put("lastError", lastError ?: JSONObject.NULL)
+            .put("activeRequestCount", activeRequestCount)
+            .put("stderrTail", JSONArray(stderrTail))
+    }
+
+    data class HealthCheckResult(
+        val ok: Boolean,
+        val latencyMs: Long,
+        val version: String?,
+        val versionString: String?,
+        val status: StatusSnapshot,
+    )
+
+    data class RpcCallResult(
+        val id: Long,
+        val method: String,
+        val result: Any?,
+        val elapsedMs: Long,
+    )
+
+    open class ButlerException(
+        val code: String,
+        message: String,
+        val rpcCode: Long? = null,
+        val dataJson: String? = null,
+        cause: Throwable? = null,
+    ) : RuntimeException(message, cause)
+
+    private class PendingRequest(
+        val id: Long,
+        val clientRequestId: String?,
+        val method: String,
+        val startedAtNs: Long,
+        val future: CompletableFuture<Any?>,
+    )
+
+    private class ManagedProcess(
+        val generation: Long,
+        val process: Process,
+        val pid: Int?,
+        val writer: BufferedWriter,
+        val reader: BufferedReader,
+        val startedAtMs: Long,
+    ) {
+        val writeLock = Any()
+        val pendingById = ConcurrentHashMap<Long, PendingRequest>()
+        val pendingIdByClientId = ConcurrentHashMap<String, Long>()
+        val stderrLines = mutableListOf<String>()
+        @Volatile
+        var stopRequested = false
+        @Volatile
+        var closed = false
+        var stdoutThread: Thread? = null
+        var stderrThread: Thread? = null
+
+        fun safeExitCode(): Int? = try {
+            process.exitValue()
+        } catch (_: IllegalThreadStateException) {
+            null
+        }
+
+        fun isProcessAlive(): Boolean = try {
+            process.isAlive
+        } catch (_: Throwable) {
+            safeExitCode() == null
+        }
+
+        fun recordStderr(line: String) {
+            synchronized(stderrLines) {
+                if (stderrLines.size >= MAX_STDERR_LINES) {
+                    stderrLines.removeAt(0)
+                }
+                stderrLines.add(line)
+            }
+        }
+
+        fun stderrSnapshot(): List<String> = synchronized(stderrLines) { stderrLines.toList() }
+
+        fun closeStreams() {
+            closeQuietly(writer)
+            closeQuietly(reader)
+            closeQuietly(process.outputStream)
+            closeQuietly(process.inputStream)
+            closeQuietly(process.errorStream)
+        }
+    }
+
+    companion object {
+        private const val TAG = "ButlerProcessManager"
+        const val BINARY_NAME = "libbutler.so"
+        const val EXPECTED_SHA256 =
+            "a8b404080ea2991c691b761297805d9e0c357ba0af9152b9e7f64f970ad39396"
+
+        const val CODE_UNAVAILABLE = "BUTLER_UNAVAILABLE"
+        const val CODE_TIMEOUT = "BUTLER_TIMEOUT"
+        const val CODE_CANCELLED = "BUTLER_CANCELLED"
+        const val CODE_RPC_ERROR = "BUTLER_RPC_ERROR"
+        const val CODE_INVALID_REQUEST = "IO_ERROR"
+
+        const val DEFAULT_RPC_TIMEOUT_MS = 30_000L
+        const val DEFAULT_STARTUP_TIMEOUT_MS = 15_000L
+        const val DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000L
+        const val MIN_RPC_TIMEOUT_MS = 100L
+        const val MAX_RPC_TIMEOUT_MS = 300_000L
+        private const val MAX_STDERR_LINES = 100
+
+        @Volatile
+        private var instance: ButlerProcessManager? = null
+
+        fun getInstance(context: Context): ButlerProcessManager {
+            return instance ?: synchronized(this) {
+                instance ?: ButlerProcessManager(context.applicationContext).also {
+                    instance = it
+                }
+            }
+        }
+
+        private fun closeQuietly(closeable: Closeable?) {
+            if (closeable == null) return
+            try {
+                closeable.close()
+            } catch (_: Throwable) {
+                // Best-effort cleanup.
+            }
+        }
+
+        private fun extractProcessPid(process: Process): Int? {
+            return try {
+                val method = process.javaClass.getMethod("pid")
+                (method.invoke(process) as? Long)?.toInt()
+            } catch (_: Throwable) {
+                try {
+                    val field = process.javaClass.getDeclaredField("pid")
+                    field.isAccessible = true
+                    (field.get(process) as? Number)?.toInt()
+                } catch (_: Throwable) {
+                    Regex("pid=(\\d+)").find(process.toString())?.groupValues?.get(1)?.toIntOrNull()
+                }
+            }
+        }
+    }
+
+    private val lifecycleLock = Any()
+    private val nextRpcId = AtomicLong(1L)
+    private val nextGeneration = AtomicLong(1L)
+    private val listenerCount = AtomicInteger(0)
+    private val listeners = ConcurrentHashMap<Int, EventListener>()
+
+    @Volatile
+    private var current: ManagedProcess? = null
+
+    @Volatile
+    private var state: State = State.STOPPED
+
+    @Volatile
+    private var cachedBinarySha256: String? = null
+
+    @Volatile
+    private var cachedVersion: String? = null
+
+    @Volatile
+    private var cachedVersionString: String? = null
+
+    @Volatile
+    private var lastExitCode: Int? = null
+
+    @Volatile
+    private var lastExitReason: String? = null
+
+    @Volatile
+    private var lastError: String? = null
+
+    fun addListener(listener: EventListener): Int {
+        val token = listenerCount.incrementAndGet()
+        listeners[token] = listener
+        return token
+    }
+
+    fun removeListener(token: Int) {
+        listeners.remove(token)
+    }
+
+    private fun binaryFile(): File = File(appContext.applicationInfo.nativeLibraryDir, BINARY_NAME)
+
+    private fun butlerRootDir(): File = File(appContext.filesDir, "butler").apply { mkdirs() }
+
+    private fun dbFile(): File {
+        val dir = File(butlerRootDir(), "db").apply { mkdirs() }
+        return File(dir, "butler.db")
+    }
+
+    private fun verifyOrHashBinary(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        val sha = digest.digest().joinToString("") { "%02x".format(it) }
+        if (sha != EXPECTED_SHA256) {
+            throw ButlerException(
+                CODE_UNAVAILABLE,
+                "Packaged libbutler.so failed SHA-256 verification (expected $EXPECTED_SHA256, got $sha)."
+            )
+        }
+        cachedBinarySha256 = sha
+        return sha
+    }
+
+    fun status(): StatusSnapshot {
+        val mp = current
+        val binary = binaryFile()
+        val alive = mp?.isProcessAlive() == true
+        val effectiveState = if (state == State.RUNNING && !alive) {
+            State.FAILED
+        } else {
+            state
+        }
+        return StatusSnapshot(
+            state = effectiveState,
+            running = alive,
+            pid = mp?.pid,
+            instanceGeneration = mp?.generation ?: 0L,
+            startedAtMs = mp?.startedAtMs,
+            version = cachedVersion,
+            versionString = cachedVersionString,
+            dbPath = dbFile().absolutePath,
+            binaryPath = binary.absolutePath,
+            binaryPresent = binary.isFile,
+            binaryExecutable = binary.isFile && binary.canExecute(),
+            binarySha256 = cachedBinarySha256,
+            lastExitCode = lastExitCode ?: mp?.safeExitCode(),
+            lastExitReason = lastExitReason,
+            lastError = lastError,
+            activeRequestCount = mp?.pendingById?.size ?: 0,
+            stderrTail = mp?.stderrSnapshot() ?: emptyList(),
+        )
+    }
+
+    private fun emitStateChanged() {
+        val snapshot = status()
+        listeners.values.forEach { listener ->
+            try {
+                listener.onStateChanged(snapshot)
+            } catch (t: Throwable) {
+                Log.w(TAG, "State listener threw", t)
+            }
+        }
+    }
+
+    private fun emitNotification(method: String, paramsJson: String?) {
+        listeners.values.forEach { listener ->
+            try {
+                listener.onNotification(method, paramsJson)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Notification listener threw for $method", t)
+            }
+        }
+    }
+
+    fun start(): StatusSnapshot {
+        val startedProcess: ManagedProcess
+        synchronized(lifecycleLock) {
+            val existing = current
+            if (existing != null && existing.isProcessAlive() && state == State.RUNNING) {
+                return status()
+            }
+
+            if (existing != null) {
+                cleanupProcessLocked(existing, reason = "replaced_dead_instance")
+            }
+
+            state = State.STARTING
+            lastError = null
+            emitStateChanged()
+
+            try {
+                val binary = binaryFile()
+                if (!binary.isFile || !binary.canExecute()) {
+                    throw ButlerException(
+                        CODE_UNAVAILABLE,
+                        "Butler executable not available at ${binary.absolutePath} " +
+                            "(build with arm64-v8a libbutler.so and useLegacyPackaging=true)."
+                    )
+                }
+
+                verifyOrHashBinary(binary)
+
+                val root = butlerRootDir()
+                val configHome = File(root, ".config").apply { mkdirs() }
+                val configDir = File(configHome, "itch").apply { mkdirs() }
+                val tmpDir = File(appContext.cacheDir, "butler-tmp").apply { mkdirs() }
+                val dbPath = dbFile().absolutePath
+
+                val args = listOf(
+                    binary.absolutePath,
+                    "daemon",
+                    "--json",
+                    "--transport", "stdio",
+                    "--low-power",
+                    "--dbpath", dbPath,
+                    "--destiny-pid", AndroidProcess.myPid().toString(),
+                )
+
+                val pb = ProcessBuilder(args).apply {
+                    directory(root)
+                    environment()["HOME"] = root.absolutePath
+                    environment()["XDG_CONFIG_HOME"] = configHome.absolutePath
+                    environment()["XDG_CONFIG_PATH"] = configDir.absolutePath
+                    environment()["TMPDIR"] = tmpDir.absolutePath
+                }
+
+                val proc = pb.start()
+                val generation = nextGeneration.getAndIncrement()
+                val pid = extractProcessPid(proc)
+                val writer = BufferedWriter(OutputStreamWriter(proc.outputStream, Charsets.UTF_8))
+                val reader = BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8))
+                val managed = ManagedProcess(
+                    generation = generation,
+                    process = proc,
+                    pid = pid,
+                    writer = writer,
+                    reader = reader,
+                    startedAtMs = System.currentTimeMillis(),
+                )
+
+                startIoThreads(managed)
+                current = managed
+                startedProcess = managed
+            } catch (t: Throwable) {
+                state = State.FAILED
+                lastError = t.message ?: t::class.java.simpleName
+                emitStateChanged()
+                if (t is ButlerException) throw t
+                throw ButlerException(CODE_UNAVAILABLE, "Failed to start Butler daemon: ${lastError}", cause = t)
+            }
+        }
+
+        // Probe real Version.Get to verify the stdio JSON-RPC daemon is responsive.
+        try {
+            val res = callInternal(
+                managed = startedProcess,
+                method = "Version.Get",
+                params = JSONObject(),
+                clientRequestId = null,
+                timeoutMs = DEFAULT_STARTUP_TIMEOUT_MS,
+            )
+            val versionObj = res.result as? JSONObject
+            val version = versionObj?.optString("version")?.takeIf { it.isNotEmpty() }
+                ?: throw ButlerException(CODE_UNAVAILABLE, "Version.Get returned empty version.")
+            val versionString = versionObj.optString("versionString").ifEmpty { version }
+
+            synchronized(lifecycleLock) {
+                if (current === startedProcess && startedProcess.isProcessAlive()) {
+                    cachedVersion = version
+                    cachedVersionString = versionString
+                    state = State.RUNNING
+                    lastError = null
+                    Log.i(TAG, "Butler started (gen=${startedProcess.generation}, pid=${startedProcess.pid}, version=$versionString)")
+                } else {
+                    throw ButlerException(
+                        CODE_UNAVAILABLE,
+                        "Butler exited during startup verification (exitCode=${startedProcess.safeExitCode()})."
+                    )
+                }
+            }
+            emitStateChanged()
+            return status()
+        } catch (t: Throwable) {
+            synchronized(lifecycleLock) {
+                if (current === startedProcess) {
+                    cleanupProcessLocked(startedProcess, reason = "startup_probe_failed")
+                    state = State.FAILED
+                    lastError = t.message ?: t::class.java.simpleName
+                }
+            }
+            emitStateChanged()
+            if (t is ButlerException) throw t
+            throw ButlerException(CODE_UNAVAILABLE, "Butler startup probe failed: ${t.message}", cause = t)
+        }
+    }
+
+    fun stop(): StatusSnapshot {
+        val target: ManagedProcess?
+        synchronized(lifecycleLock) {
+            target = current
+            if (target == null) {
+                state = State.STOPPED
+                emitStateChanged()
+                return status()
+            }
+            state = State.STOPPING
+            target.stopRequested = true
+            emitStateChanged()
+        }
+
+        if (target != null && target.isProcessAlive()) {
+            try {
+                callInternal(
+                    managed = target,
+                    method = "Meta.Shutdown",
+                    params = JSONObject(),
+                    clientRequestId = null,
+                    timeoutMs = 5_000L,
+                )
+            } catch (t: Throwable) {
+                Log.w(TAG, "Meta.Shutdown RPC failed during stop(): ${t.message}")
+            }
+
+            val exitedGracefully = target.process.waitFor(DEFAULT_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            if (exitedGracefully) {
+                val exit = target.safeExitCode()
+                synchronized(lifecycleLock) {
+                    lastExitCode = exit
+                    lastExitReason = if (exit == 0) "graceful_shutdown" else "shutdown_nonzero_exit"
+                }
+            } else {
+                val wasAliveBeforeKill = target.isProcessAlive()
+                val killStartNs = System.nanoTime()
+                target.process.destroyForcibly()
+                target.process.waitFor(5_000L, TimeUnit.MILLISECONDS)
+                val killElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - killStartNs)
+                val exit = target.safeExitCode()
+                synchronized(lifecycleLock) {
+                    lastExitCode = exit
+                    lastExitReason = when {
+                        !wasAliveBeforeKill -> "exited_before_forced_kill"
+                        exit != null && exit != 0 -> "forced_kill_after_shutdown_timeout"
+                        else -> "forced_kill_zero_exit_anomaly"
+                    }
+                }
+                Log.w(
+                    TAG,
+                    "Forced kill on Butler (gen=${target.generation}, pid=${target.pid}, " +
+                        "wasAliveBeforeKill=$wasAliveBeforeKill, elapsedMs=$killElapsedMs, exitCode=$exit)"
+                )
+            }
+        }
+
+        synchronized(lifecycleLock) {
+            if (current === target) {
+                cleanupProcessLocked(target, reason = lastExitReason ?: "stopped")
+                state = State.STOPPED
+            }
+        }
+        emitStateChanged()
+        return status()
+    }
+
+    fun restart(): StatusSnapshot {
+        stop()
+        return start()
+    }
+
+    fun healthCheck(timeoutMs: Long = 5_000L): HealthCheckResult {
+        val managed = ensureRunning()
+        val startNs = System.nanoTime()
+        val res = callInternal(
+            managed = managed,
+            method = "Version.Get",
+            params = JSONObject(),
+            clientRequestId = null,
+            timeoutMs = timeoutMs.coerceIn(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS),
+        )
+        val latencyMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+        val obj = res.result as? JSONObject
+        val version = obj?.optString("version")?.takeIf { it.isNotEmpty() }
+        val versionString = obj?.optString("versionString")?.ifEmpty { version }
+        if (version != null) {
+            cachedVersion = version
+            cachedVersionString = versionString
+        }
+        return HealthCheckResult(
+            ok = version != null && managed.isProcessAlive(),
+            latencyMs = latencyMs,
+            version = version,
+            versionString = versionString,
+            status = status(),
+        )
+    }
+
+    fun call(
+        method: String,
+        params: JSONObject = JSONObject(),
+        clientRequestId: String? = null,
+        timeoutMs: Long = DEFAULT_RPC_TIMEOUT_MS,
+    ): RpcCallResult {
+        val trimmedMethod = method.trim()
+        if (trimmedMethod.isEmpty()) {
+            throw ButlerException(CODE_INVALID_REQUEST, "Butler RPC method name cannot be empty.")
+        }
+        val clampedTimeout = timeoutMs.coerceIn(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS)
+        val managed = ensureRunning()
+        return callInternal(managed, trimmedMethod, params, clientRequestId, clampedTimeout)
+    }
+
+    fun cancelRequest(clientRequestId: String): Boolean {
+        val mp = current ?: return false
+        val rpcId = mp.pendingIdByClientId.remove(clientRequestId) ?: return false
+        val pending = mp.pendingById.remove(rpcId) ?: return false
+        pending.future.completeExceptionally(
+            ButlerException(
+                CODE_CANCELLED,
+                "Butler RPC \"${pending.method}\" was cancelled by caller (daemon remains running)."
+            )
+        )
+        return true
+    }
+
+    private fun ensureRunning(): ManagedProcess {
+        val existing = current
+        if (existing != null && existing.isProcessAlive() && state == State.RUNNING) {
+            return existing
+        }
+        start()
+        return current?.takeIf { it.isProcessAlive() }
+            ?: throw ButlerException(CODE_UNAVAILABLE, lastError ?: "Butler daemon is not running.")
+    }
+
+    private fun callInternal(
+        managed: ManagedProcess,
+        method: String,
+        params: JSONObject,
+        clientRequestId: String?,
+        timeoutMs: Long,
+    ): RpcCallResult {
+        if (!managed.isProcessAlive()) {
+            val exit = managed.safeExitCode()
+            throw ButlerException(
+                CODE_UNAVAILABLE,
+                "Butler daemon is not alive (exitCode=$exit, stderrTail=${managed.stderrSnapshot()})."
+            )
+        }
+
+        val id = nextRpcId.getAndIncrement()
+        val future = CompletableFuture<Any?>()
+        val pending = PendingRequest(
+            id = id,
+            clientRequestId = clientRequestId,
+            method = method,
+            startedAtNs = System.nanoTime(),
+            future = future,
+        )
+
+        managed.pendingById[id] = pending
+        if (clientRequestId != null) {
+            managed.pendingIdByClientId[clientRequestId] = id
+        }
+
+        val request = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", id)
+            .put("method", method)
+            .put("params", params)
+
+        try {
+            synchronized(managed.writeLock) {
+                managed.writer.write(request.toString())
+                managed.writer.write("\n")
+                managed.writer.flush()
+            }
+        } catch (t: Throwable) {
+            removePending(managed, pending)
+            val exit = managed.safeExitCode()
+            throw ButlerException(
+                CODE_UNAVAILABLE,
+                "Failed writing \"$method\" to Butler stdin (exitCode=$exit, stderrTail=${managed.stderrSnapshot()}).",
+                cause = t,
+            )
+        }
+
+        return try {
+            val result = future.get(timeoutMs, TimeUnit.MILLISECONDS)
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pending.startedAtNs)
+            RpcCallResult(id = id, method = method, result = result, elapsedMs = elapsedMs)
+        } catch (_: TimeoutException) {
+            removePending(managed, pending)
+            throw ButlerException(
+                CODE_TIMEOUT,
+                "Butler RPC \"$method\" timed out after ${timeoutMs}ms " +
+                    "(pid=${managed.pid}, exitCode=${managed.safeExitCode()}, stderrTail=${managed.stderrSnapshot()})."
+            )
+        } catch (_: CancellationException) {
+            removePending(managed, pending)
+            throw ButlerException(
+                CODE_CANCELLED,
+                "Butler RPC \"$method\" was cancelled."
+            )
+        } catch (ex: ExecutionException) {
+            removePending(managed, pending)
+            val cause = ex.cause
+            if (cause is ButlerException) throw cause
+            throw ButlerException(
+                CODE_UNAVAILABLE,
+                cause?.message ?: "Butler RPC \"$method\" failed.",
+                cause = cause,
+            )
+        } finally {
+            removePending(managed, pending)
+        }
+    }
+
+    private fun removePending(managed: ManagedProcess, pending: PendingRequest) {
+        managed.pendingById.remove(pending.id)
+        if (pending.clientRequestId != null) {
+            managed.pendingIdByClientId.remove(pending.clientRequestId, pending.id)
+        }
+    }
+
+    private fun startIoThreads(managed: ManagedProcess) {
+        val stderrThread = Thread({
+            try {
+                BufferedReader(InputStreamReader(managed.process.errorStream, Charsets.UTF_8)).useLines { lines ->
+                    lines.forEach { line ->
+                        managed.recordStderr(line)
+                        Log.d(TAG, "[butler stderr gen=${managed.generation}] $line")
+                    }
+                }
+            } catch (_: Throwable) {
+                // Stream closed during shutdown.
+            }
+        }, "butler-stderr-${managed.generation}").apply {
+            isDaemon = true
+            start()
+        }
+
+        val stdoutThread = Thread({
+            var failureMessage = "Unexpected EOF from Butler stdout."
+            try {
+                while (true) {
+                    val line = managed.reader.readLine() ?: break
+                    handleIncomingLine(managed, line)
+                }
+            } catch (t: Throwable) {
+                failureMessage = "Butler stdout read error: ${t.message ?: t::class.java.simpleName}"
+            } finally {
+                val exit = waitBriefExitCode(managed)
+                val reason = if (managed.stopRequested) "graceful_shutdown" else "unexpected_eof"
+                val detail = "$failureMessage (gen=${managed.generation}, pid=${managed.pid}, exitCode=$exit, stderrTail=${managed.stderrSnapshot()})"
+                failAllPending(managed, CODE_UNAVAILABLE, detail)
+                var notifyState = false
+                synchronized(lifecycleLock) {
+                    if (current === managed) {
+                        lastExitCode = exit
+                        lastExitReason = reason
+                        if (!managed.stopRequested) {
+                            state = State.FAILED
+                            lastError = detail
+                            Log.w(TAG, detail)
+                        } else {
+                            state = State.STOPPED
+                        }
+                        notifyState = true
+                    }
+                }
+                if (notifyState) {
+                    emitStateChanged()
+                }
+            }
+        }, "butler-stdout-${managed.generation}").apply {
+            isDaemon = true
+            start()
+        }
+
+        managed.stderrThread = stderrThread
+        managed.stdoutThread = stdoutThread
+    }
+
+    private fun waitBriefExitCode(managed: ManagedProcess): Int? {
+        managed.safeExitCode()?.let { return it }
+        return try {
+            if (managed.process.waitFor(500L, TimeUnit.MILLISECONDS)) {
+                managed.safeExitCode()
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun handleIncomingLine(managed: ManagedProcess, line: String) {
+        val msg = try {
+            JSONObject(line)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Ignoring non-JSON line on Butler stdout: $line", t)
+            return
+        }
+
+        val hasId = msg.has("id") && !msg.isNull("id")
+        val hasMethod = msg.has("method") && !msg.isNull("method")
+
+        // Server-initiated notification (no id, has method)
+        if (!hasId && hasMethod) {
+            val method = msg.optString("method")
+            val paramsJson = if (msg.has("params") && !msg.isNull("params")) {
+                msg.get("params").toString()
+            } else {
+                null
+            }
+            emitNotification(method, paramsJson)
+            return
+        }
+
+        // Reverse request from Butler (has id AND method) — reject explicitly so daemon never deadlocks
+        if (hasId && hasMethod) {
+            val reverseId = msg.optLong("id", Long.MIN_VALUE)
+            val method = msg.optString("method")
+            Log.w(TAG, "Rejecting unsupported reverse request from Butler: method=$method id=$reverseId")
+            val reply = JSONObject()
+                .put("jsonrpc", "2.0")
+                .put("id", reverseId)
+                .put(
+                    "error",
+                    JSONObject()
+                        .put("code", -32601L)
+                        .put("message", "Reverse request \"$method\" is not supported on Android yet.")
+                )
+            try {
+                synchronized(managed.writeLock) {
+                    managed.writer.write(reply.toString())
+                    managed.writer.write("\n")
+                    managed.writer.flush()
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed sending reverse-request rejection", t)
+            }
+            return
+        }
+
+        // Standard response to a renderer/manager RPC request
+        if (hasId && (msg.has("result") || msg.has("error"))) {
+            val id = msg.optLong("id", Long.MIN_VALUE)
+            val pending = managed.pendingById.remove(id) ?: return
+            if (pending.clientRequestId != null) {
+                managed.pendingIdByClientId.remove(pending.clientRequestId, id)
+            }
+
+            if (msg.has("error") && !msg.isNull("error")) {
+                val errObj = msg.getJSONObject("error")
+                val rpcCode = errObj.optLong("code", -1L)
+                val rpcMsg = errObj.optString("message", "Butler RPC error")
+                val dataJson = if (errObj.has("data") && !errObj.isNull("data")) {
+                    errObj.get("data").toString()
+                } else {
+                    null
+                }
+                pending.future.completeExceptionally(
+                    ButlerException(
+                        code = CODE_RPC_ERROR,
+                        message = rpcMsg,
+                        rpcCode = rpcCode,
+                        dataJson = dataJson,
+                    )
+                )
+                return
+            }
+
+            val resultValue: Any? = if (msg.has("result") && !msg.isNull("result")) {
+                msg.get("result")
+            } else {
+                null
+            }
+            pending.future.complete(resultValue)
+        }
+    }
+
+    private fun failAllPending(managed: ManagedProcess, code: String, message: String) {
+        val entries = managed.pendingById.values.toList()
+        managed.pendingById.clear()
+        managed.pendingIdByClientId.clear()
+        entries.forEach { pending ->
+            pending.future.completeExceptionally(ButlerException(code, message))
+        }
+    }
+
+    private fun cleanupProcessLocked(managed: ManagedProcess, reason: String) {
+        if (managed.closed) return
+        managed.closed = true
+        failAllPending(managed, CODE_UNAVAILABLE, "Butler daemon stopped ($reason).")
+        managed.closeStreams()
+        if (managed.isProcessAlive()) {
+            managed.process.destroyForcibly()
+            try {
+                managed.process.waitFor(3_000L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        try {
+            managed.stderrThread?.join(1_000L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        if (current === managed) {
+            current = null
+        }
+    }
+}

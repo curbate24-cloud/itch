@@ -15,10 +15,18 @@ android {
         versionCode 1
         versionName "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters "arm64-v8a"
+        }
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
     buildTypes {
@@ -27,6 +35,43 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
+}
+
+def expectedButlerSha256 = "a8b404080ea2991c691b761297805d9e0c357ba0af9152b9e7f64f970ad39396"
+def requireButlerBinary = project.hasProperty('requireButlerBinary') &&
+    project.property('requireButlerBinary').toString().toBoolean()
+
+tasks.register('verifyButlerBinary') {
+    def binary = file("src/main/jniLibs/arm64-v8a/libbutler.so")
+    doLast {
+        if (!binary.isFile()) {
+            def msg = "Missing libbutler.so at ${binary.absolutePath} (expected SHA-256 ${expectedButlerSha256})."
+            if (requireButlerBinary) {
+                throw new GradleException(msg)
+            }
+            logger.warn("WARNING: ${msg} App will build, but Butler will report BUTLER_UNAVAILABLE at runtime.")
+            return
+        }
+        def digest = java.security.MessageDigest.getInstance("SHA-256")
+        binary.withInputStream { input ->
+            byte[] buf = new byte[65536]
+            int n
+            while ((n = input.read(buf)) > 0) {
+                digest.update(buf, 0, n)
+            }
+        }
+        def actual = digest.digest().collect { String.format("%02x", it) }.join("")
+        if (actual != expectedButlerSha256) {
+            throw new GradleException(
+                "libbutler.so SHA-256 mismatch!\n  expected: ${expectedButlerSha256}\n  actual:   ${actual}"
+            )
+        }
+        logger.lifecycle("Verified android/app libbutler.so SHA-256: ${actual} (${binary.length()} bytes)")
+    }
+}
+
+tasks.named('preBuild') {
+    dependsOn 'verifyButlerBinary'
 }
 
 repositories {

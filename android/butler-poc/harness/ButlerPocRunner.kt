@@ -82,6 +82,23 @@ class ButlerPocRunner(private val context: Context) {
             .put("stderrTail", JSONArray(stderrTail))
     }
 
+    data class KillDiagnostics(
+        val pid: Int?,
+        val wasAliveBeforeKill: Boolean,
+        val killElapsedMs: Long,
+        val exitCode: Int,
+        val outcome: String,
+        val stderrTail: List<String>,
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("pid", pid ?: JSONObject.NULL)
+            .put("wasAliveBeforeKill", wasAliveBeforeKill)
+            .put("killElapsedMs", killElapsedMs)
+            .put("exitCode", exitCode)
+            .put("outcome", outcome)
+            .put("stderrTail", JSONArray(stderrTail))
+    }
+
     data class FaultToleranceResult(
         val unknownMethodCode: Long,
         val unknownMethodMessage: String,
@@ -89,7 +106,9 @@ class ButlerPocRunner(private val context: Context) {
         val timeoutElapsedMs: Long,
         val timeoutProcessExited: Boolean,
         val timeoutExitCode: Int?,
+        val timeoutKillDiagnostics: KillDiagnostics,
         val forcedKillExitCode: Int,
+        val forcedKillDiagnostics: KillDiagnostics,
         val postKillRpcFailedFast: Boolean,
         val postKillErrorSummary: String,
         val recoveryCycle: CycleResult,
@@ -101,7 +120,9 @@ class ButlerPocRunner(private val context: Context) {
             .put("timeoutElapsedMs", timeoutElapsedMs)
             .put("timeoutProcessExited", timeoutProcessExited)
             .put("timeoutExitCode", timeoutExitCode ?: JSONObject.NULL)
+            .put("timeoutKillDiagnostics", timeoutKillDiagnostics.toJson())
             .put("forcedKillExitCode", forcedKillExitCode)
+            .put("forcedKillDiagnostics", forcedKillDiagnostics.toJson())
             .put("postKillRpcFailedFast", postKillRpcFailedFast)
             .put("postKillErrorSummary", postKillErrorSummary)
             .put("recoveryCycle", recoveryCycle.toJson())
@@ -377,16 +398,54 @@ class ButlerPocRunner(private val context: Context) {
             }
         }
 
-        fun forceKillAndWait(timeoutMs: Long = 5_000L): Int {
-            process.destroyForcibly()
+        fun extractPid(): Int? {
+            return try {
+                val method = process.javaClass.getMethod("pid")
+                (method.invoke(process) as? Long)?.toInt()
+            } catch (_: Throwable) {
+                try {
+                    val field = process.javaClass.getDeclaredField("pid")
+                    field.isAccessible = true
+                    (field.get(process) as? Number)?.toInt()
+                } catch (_: Throwable) {
+                    Regex("pid=(\\d+)").find(process.toString())?.groupValues?.get(1)?.toIntOrNull()
+                }
+            }
+        }
+
+        fun forceKillAndWait(timeoutMs: Long = 5_000L): KillDiagnostics {
+            val pid = extractPid()
+            val wasAliveBeforeKill = try {
+                process.isAlive
+            } catch (_: Throwable) {
+                safeExitCode() == null
+            }
+            val startNs = System.nanoTime()
+            if (wasAliveBeforeKill) {
+                process.destroyForcibly()
+            }
             val exited = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
             try {
                 stderrThread.join(2_000L)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
             check(exited) { "Butler process did not terminate within ${timeoutMs}ms after destroyForcibly()" }
-            return process.exitValue()
+            val exitCode = process.exitValue()
+            val outcome = when {
+                !wasAliveBeforeKill -> "exited_before_kill"
+                exitCode != 0 -> "killed_nonzero_exit"
+                else -> "alive_killed_zero_exit_anomaly"
+            }
+            return KillDiagnostics(
+                pid = pid,
+                wasAliveBeforeKill = wasAliveBeforeKill,
+                killElapsedMs = elapsedMs,
+                exitCode = exitCode,
+                outcome = outcome,
+                stderrTail = stderrSnapshot(),
+            )
         }
 
         override fun close() {
@@ -592,7 +651,7 @@ class ButlerPocRunner(private val context: Context) {
         val unknownMsg: String
         var timedOut = false
         var timeoutElapsedMs = 0L
-        var timeoutExitCode: Int? = null
+        var timeoutKill: KillDiagnostics
 
         startSession(binary, butlerRoot, dbPath, env).use { session ->
             val rpcErr = try {
@@ -613,17 +672,17 @@ class ButlerPocRunner(private val context: Context) {
             timeoutElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - timeoutStartNs)
             check(timedOut) { "Expected ButlerTimeoutException while calling blocking Meta.Flow" }
 
-            timeoutExitCode = session.forceKillAndWait()
+            timeoutKill = session.forceKillAndWait()
         }
 
         // 3: Unexpected termination (SIGKILL) + fast failure on subsequent RPC
-        val killExitCode: Int
+        val killDiag: KillDiagnostics
         var postKillFailedFast = false
         var postKillSummary: String
 
         startSession(binary, butlerRoot, dbPath, env).use { session ->
             session.call("Version.Get", JSONObject(), DEFAULT_RPC_TIMEOUT_MS)
-            killExitCode = session.forceKillAndWait()
+            killDiag = session.forceKillAndWait()
 
             postKillSummary = try {
                 session.call("Version.Get", JSONObject(), 2_000L)
@@ -643,9 +702,11 @@ class ButlerPocRunner(private val context: Context) {
             unknownMethodMessage = unknownMsg,
             timeoutTriggeredOnMetaFlow = timedOut,
             timeoutElapsedMs = timeoutElapsedMs,
-            timeoutProcessExited = timeoutExitCode != null,
-            timeoutExitCode = timeoutExitCode,
-            forcedKillExitCode = killExitCode,
+            timeoutProcessExited = true,
+            timeoutExitCode = timeoutKill.exitCode,
+            timeoutKillDiagnostics = timeoutKill,
+            forcedKillExitCode = killDiag.exitCode,
+            forcedKillDiagnostics = killDiag,
             postKillRpcFailedFast = postKillFailedFast,
             postKillErrorSummary = postKillSummary,
             recoveryCycle = recovery,
