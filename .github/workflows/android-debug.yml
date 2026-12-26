@@ -74,7 +74,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon
 
       - name: Upload debug & androidTest APK artifacts
         uses: actions/upload-artifact@v4
