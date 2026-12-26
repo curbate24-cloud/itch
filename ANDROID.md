@@ -2,7 +2,7 @@
 
 This project wraps the standalone browser build of the original itch.io React + Redux renderer (`dist/web`) inside a Capacitor 8.x Android shell. The desktop Electron application (`npm run start` / `npm run compile`) remains unchanged.
 
-> **Current Scope (Phase 3A):** Android shell + native bridge foundation (`ItchNativeBridgePlugin.kt`, registered in `MainActivity.java`). Implements only safe device/OS info, app-private `cacheDir` size, and validated `http`/`https` external URL opening. No Butler daemon, OAuth sign-in, downloads, APK installation, SAF picker, app log reader, native browser overlay, or HTML5 game launcher are implemented yet. See [`NATIVE_BRIDGE.md`](./NATIVE_BRIDGE.md) for the full contract and capability matrix.
+> **Current Scope (Phase 3F.2):** Android shell + native bridge (`ItchNativeBridgePlugin.kt`), singleton ARM64 Butler daemon (`ButlerProcessManager.kt`), and SAF directory + file-operation bridge (`SafDirectoryManager.kt`, `SafFileOperations.kt`, `src/web/bridge.ts` `saf.*`). No OAuth sign-in, downloads, APK installation, app log reader, native browser overlay, or HTML5 game launcher are implemented yet. See [`NATIVE_BRIDGE.md`](./NATIVE_BRIDGE.md) for the full contract, verified Phase 3F.2 results, and known limitations.
 
 ## Identity & Toolchain
 
@@ -27,8 +27,9 @@ This project wraps the standalone browser build of the original itch.io React + 
   - Serves `dist/web` on `http://0.0.0.0:3000` with esbuild watch mode.
   - Built in **development** mode: the `?scene=hub` flag is enabled for visual inspection of `HubScene` with real empty/signed-out states.
   - Capacitor native plugins (`StatusBar`, `SplashScreen`) automatically no-op in regular desktop browsers.
-- **Android APK (`bun run android:apk:debug` or GitHub Actions):**
-  - Runs `compile:web` (**production** mode, where `?scene=hub` is stripped), runs `check:web -- --prod`, executes `cap sync android`, and compiles `android/app/build/outputs/apk/debug/app-debug.apk`.
+- **Android Debug APK (`bun run android:apk:debug` or GitHub Actions `android-debug.yml`):**
+  - Runs `compile:web:android-debug` (`NODE_ENV=production` + `--android-debug`, enabling the temporary `window.__safTest` handle on Android only), runs `check:web`, executes `cap sync android`, and compiles `android/app/build/outputs/apk/debug/app-debug.apk`.
+  - Production sync (`bun run android:sync`) runs `compile:web` without `--android-debug` and `check:web -- --prod`, which strips both `?scene=hub` and `window.__safTest`.
   - Static assets are embedded locally inside the APK and served from `https://localhost/`.
 - **Desktop Electron (unchanged):**
   - `npm run start` launches Electron via `develop.mjs`.
