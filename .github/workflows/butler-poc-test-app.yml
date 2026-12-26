@@ -1,0 +1,81 @@
+name: "butler-poc-test-app"
+
+# Manual trigger only — never triggers automatically and never re-runs Butler cross-compilation.
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: "Existing butler-arm64-poc workflow run ID containing libbutler.so"
+        required: true
+        default: "51948131628"
+        type: string
+      expected_sha256:
+        description: "Expected SHA-256 of the raw libbutler.so binary"
+        required: true
+        default: "a8b404080ea2991c691b761297805d9e0c357ba0af9152b9e7f64f970ad39396"
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-disposable-test-app:
+    name: Build disposable Butler POC test APKs (reuses existing artifact)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download existing butler-android-arm64-poc artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          DEST="android/butler-poc/test-app/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$DEST"
+          gh run download "$RUN_ID" \
+            --name butler-android-arm64-poc \
+            --dir /tmp/butler-artifact
+          cp /tmp/butler-artifact/libbutler.so "$DEST/libbutler.so"
+
+      - name: Verify exact SHA-256 of libbutler.so
+        env:
+          EXPECTED: ${{ inputs.expected_sha256 }}
+        run: |
+          BIN="android/butler-poc/test-app/app/src/main/jniLibs/arm64-v8a/libbutler.so"
+          ACTUAL="$(sha256sum "$BIN" | awk '{print $1}')"
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
+          test "$ACTUAL" = "$EXPECTED"
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Android SDK (API 36)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      - name: Setup Gradle 8.14.3
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Build disposable debug & instrumented test APKs
+        working-directory: android/butler-poc/test-app
+        run: |
+          gradle assembleDebug assembleDebugAndroidTest --no-daemon
+
+      - name: Upload disposable Butler POC test APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: butler-poc-test-app-apks
+          path: |
+            android/butler-poc/test-app/app/build/outputs/apk/debug/app-debug.apk
+            android/butler-poc/test-app/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
