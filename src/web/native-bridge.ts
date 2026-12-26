@@ -137,6 +137,135 @@ export interface SafReleaseResult {
   errorMessage: string | null;
 }
 
+export type SafFileErrorCode =
+  | "INVALID_URI"
+  | "INVALID_NAME"
+  | "PERMISSION_DENIED"
+  | "MISSING_DOCUMENT"
+  | "NOT_A_DIRECTORY"
+  | "NOT_A_FILE"
+  | "FILE_EXISTS"
+  | "FILE_TOO_LARGE"
+  | "CANCELLED"
+  | "IO_ERROR"
+  | "PROVIDER_ERROR"
+  | "INVALID_ARGUMENT"
+  | "INVALID_OPERATION_ID"
+  | "OPERATION_ALREADY_ACTIVE";
+
+export type SafCopyStatus = "ok" | "cancelled" | "error";
+
+export interface SafFileEntry {
+  uri: string;
+  name: string;
+  mimeType: string | null;
+  isDirectory: boolean;
+  sizeBytes: number;
+  lastModifiedMs: number;
+  canRead: boolean;
+  canWrite: boolean;
+}
+
+export interface SafListFilesOptions {
+  treeUri: string;
+}
+
+export interface SafListFilesResult {
+  ok: boolean;
+  files: SafFileEntry[];
+  errorCode: SafFileErrorCode | null;
+  errorMessage: string | null;
+}
+
+export interface SafCreateFileOptions {
+  treeUri: string;
+  name: string;
+  mimeType?: string;
+}
+
+export interface SafCreateFileResult {
+  ok: boolean;
+  file: SafFileEntry | null;
+  errorCode: SafFileErrorCode | null;
+  errorMessage: string | null;
+}
+
+export interface SafWriteUtf8Options {
+  treeUri: string;
+  fileUri: string;
+  content: string;
+}
+
+export interface SafWriteFileResult {
+  ok: boolean;
+  uri: string;
+  bytesWritten: number;
+  sha256: string | null;
+  errorCode: SafFileErrorCode | null;
+  errorMessage: string | null;
+}
+
+export interface SafReadUtf8Options {
+  treeUri: string;
+  fileUri: string;
+  maxBytes?: number;
+  operationId?: string;
+}
+
+export interface SafReadFileResult {
+  ok: boolean;
+  uri: string;
+  content: string | null;
+  bytesRead: number;
+  sha256: string | null;
+  errorCode: SafFileErrorCode | null;
+  errorMessage: string | null;
+}
+
+export interface SafCopyFileOptions {
+  treeUri: string;
+  sourceFileUri: string;
+  destinationName: string;
+  mimeType?: string;
+  bufferSize?: number;
+  expectedSha256?: string;
+  operationId?: string;
+}
+
+export interface SafCopyFileResult {
+  ok: boolean;
+  status: SafCopyStatus;
+  sourceUri: string;
+  destination: SafFileEntry | null;
+  bytesCopied: number;
+  sha256: string | null;
+  partialCleanedUp: boolean | null;
+  errorCode: SafFileErrorCode | null;
+  errorMessage: string | null;
+}
+
+export interface SafDeleteFileOptions {
+  treeUri: string;
+  fileUri: string;
+}
+
+export interface SafDeleteFileResult {
+  ok: boolean;
+  uri: string;
+  deleted: boolean;
+  errorCode: SafFileErrorCode | null;
+  errorMessage: string | null;
+}
+
+export interface SafCancelOperationOptions {
+  operationId: string;
+}
+
+export interface SafCancelOperationResult {
+  cancelled: boolean;
+  operationId: string;
+}
+
 export interface NativeCapabilitiesMap {
   getPlatformInfo: NativeCapabilityStatus;
   sysinfoReport: NativeCapabilityStatus;
@@ -148,6 +277,7 @@ export interface NativeCapabilitiesMap {
   butlerdCall: NativeCapabilityStatus;
   butlerLifecycle: NativeCapabilityStatus;
   safDirectory: NativeCapabilityStatus;
+  safFileOperations: NativeCapabilityStatus;
   getPathForFile: NativeCapabilityStatus;
   getGPUFeatureStatus: NativeCapabilityStatus;
   legacyMarketPath: NativeCapabilityStatus;
@@ -169,6 +299,15 @@ interface ItchNativeBridgePlugin {
   releaseDirectoryPermission(options: {
     uri: string;
   }): Promise<SafReleaseResult>;
+  listFiles(options: SafListFilesOptions): Promise<SafListFilesResult>;
+  createFile(options: SafCreateFileOptions): Promise<SafCreateFileResult>;
+  writeUtf8(options: SafWriteUtf8Options): Promise<SafWriteFileResult>;
+  readUtf8(options: SafReadUtf8Options): Promise<SafReadFileResult>;
+  copyFile(options: SafCopyFileOptions): Promise<SafCopyFileResult>;
+  deleteFile(options: SafDeleteFileOptions): Promise<SafDeleteFileResult>;
+  cancelSafOperation(
+    options: SafCancelOperationOptions
+  ): Promise<SafCancelOperationResult>;
   pathKind(options: { path: string }): Promise<{ kind: PathKind }>;
   butlerStart(): Promise<ButlerStatus>;
   butlerStop(): Promise<ButlerStatus>;
@@ -255,6 +394,125 @@ export function mapSelectResultToFilePaths(
   );
 }
 
+type SafFileOpsPlugin = Pick<
+  ItchNativeBridgePlugin,
+  | "listFiles"
+  | "createFile"
+  | "writeUtf8"
+  | "readUtf8"
+  | "copyFile"
+  | "deleteFile"
+  | "cancelSafOperation"
+>;
+
+function callSafMethod<T>(
+  capability: string,
+  method: ((...args: any[]) => Promise<T>) | undefined,
+  invoke: (fn: (...args: any[]) => Promise<T>) => Promise<T>
+): Promise<T> {
+  if (typeof method !== "function") {
+    return Promise.reject(
+      new NativeBridgeError(
+        "NOT_IMPLEMENTED",
+        capability,
+        `Native plugin method for "${capability}" is not available.`
+      )
+    );
+  }
+  return callNative(capability, () => invoke(method));
+}
+
+/**
+ * Pure wrapper factory for Phase 3F.1 native SAF file-operation methods.
+ * Exported for deterministic unit testing against the real forwarding logic.
+ */
+export function createSafFileOpsBridge(plugin: Partial<SafFileOpsPlugin>) {
+  return {
+    listFiles: (options: SafListFilesOptions): Promise<SafListFilesResult> =>
+      callSafMethod("saf.listFiles", plugin.listFiles, (fn) =>
+        fn.call(plugin, { treeUri: options.treeUri })
+      ),
+
+    createFile: (options: SafCreateFileOptions): Promise<SafCreateFileResult> => {
+      const payload: SafCreateFileOptions = {
+        treeUri: options.treeUri,
+        name: options.name,
+      };
+      if (options.mimeType !== undefined) {
+        payload.mimeType = options.mimeType;
+      }
+      return callSafMethod("saf.createFile", plugin.createFile, (fn) =>
+        fn.call(plugin, payload)
+      );
+    },
+
+    writeUtf8: (options: SafWriteUtf8Options): Promise<SafWriteFileResult> =>
+      callSafMethod("saf.writeUtf8", plugin.writeUtf8, (fn) =>
+        fn.call(plugin, {
+          treeUri: options.treeUri,
+          fileUri: options.fileUri,
+          content: options.content,
+        })
+      ),
+
+    readUtf8: (options: SafReadUtf8Options): Promise<SafReadFileResult> => {
+      const payload: SafReadUtf8Options = {
+        treeUri: options.treeUri,
+        fileUri: options.fileUri,
+      };
+      if (options.maxBytes !== undefined) {
+        payload.maxBytes = options.maxBytes;
+      }
+      if (options.operationId !== undefined) {
+        payload.operationId = options.operationId;
+      }
+      return callSafMethod("saf.readUtf8", plugin.readUtf8, (fn) =>
+        fn.call(plugin, payload)
+      );
+    },
+
+    copyFile: (options: SafCopyFileOptions): Promise<SafCopyFileResult> => {
+      const payload: SafCopyFileOptions = {
+        treeUri: options.treeUri,
+        sourceFileUri: options.sourceFileUri,
+        destinationName: options.destinationName,
+      };
+      if (options.mimeType !== undefined) {
+        payload.mimeType = options.mimeType;
+      }
+      if (options.bufferSize !== undefined) {
+        payload.bufferSize = options.bufferSize;
+      }
+      if (options.expectedSha256 !== undefined) {
+        payload.expectedSha256 = options.expectedSha256;
+      }
+      if (options.operationId !== undefined) {
+        payload.operationId = options.operationId;
+      }
+      return callSafMethod("saf.copyFile", plugin.copyFile, (fn) =>
+        fn.call(plugin, payload)
+      );
+    },
+
+    deleteFile: (options: SafDeleteFileOptions): Promise<SafDeleteFileResult> =>
+      callSafMethod("saf.deleteFile", plugin.deleteFile, (fn) =>
+        fn.call(plugin, {
+          treeUri: options.treeUri,
+          fileUri: options.fileUri,
+        })
+      ),
+
+    cancelSafOperation: (
+      options: SafCancelOperationOptions
+    ): Promise<SafCancelOperationResult> =>
+      callSafMethod("saf.cancelOperation", plugin.cancelSafOperation, (fn) =>
+        fn.call(plugin, { operationId: options.operationId })
+      ),
+  };
+}
+
+const safFileOpsNative = createSafFileOpsBridge(nativePlugin);
+
 export const androidBridge = {
   getCapabilities: () =>
     callNative("bridge.getCapabilities", () => nativePlugin.getCapabilities()),
@@ -310,6 +568,14 @@ export const androidBridge = {
     callNative("saf.releaseDirectoryPermission", () =>
       nativePlugin.releaseDirectoryPermission({ uri })
     ),
+
+  listFiles: safFileOpsNative.listFiles,
+  createFile: safFileOpsNative.createFile,
+  writeUtf8: safFileOpsNative.writeUtf8,
+  readUtf8: safFileOpsNative.readUtf8,
+  copyFile: safFileOpsNative.copyFile,
+  deleteFile: safFileOpsNative.deleteFile,
+  cancelSafOperation: safFileOpsNative.cancelSafOperation,
 
   pathKind: async (path: string): Promise<PathKind> => {
     const res = await callNative("files.pathKind", () =>

@@ -7,8 +7,10 @@ import {
   UnsupportedInBrowserError,
 } from "./errors";
 import {
+  createSafFileOpsBridge,
   mapSelectResultToFilePaths,
   type SafDirectoryInfo,
+  type SafFileEntry,
   type SafSelectDirectoryResult,
 } from "./native-bridge";
 
@@ -27,6 +29,17 @@ const sampleDirectory: SafDirectoryInfo = {
   status: "valid",
   errorCode: null,
   errorMessage: null,
+};
+
+const sampleFile: SafFileEntry = {
+  uri: "content://com.android.externalstorage.documents/tree/primary%3AGames/document/primary%3AGames%2Ftest.txt",
+  name: "test.txt",
+  mimeType: "text/plain",
+  isDirectory: false,
+  sizeBytes: 128,
+  lastModifiedMs: 1735200001000,
+  canRead: true,
+  canWrite: true,
 };
 
 describe("SAF bridge browser fallback", () => {
@@ -82,11 +95,20 @@ describe("SAF bridge browser fallback", () => {
 describe("SAF error deserialization", () => {
   const safCodes = [
     "INVALID_URI",
+    "INVALID_NAME",
     "PERMISSION_DENIED",
     "MISSING_DOCUMENT",
     "NOT_A_DIRECTORY",
+    "NOT_A_FILE",
+    "FILE_EXISTS",
+    "FILE_TOO_LARGE",
+    "CANCELLED",
     "PROVIDER_ERROR",
     "PICKER_ALREADY_ACTIVE",
+    "INVALID_ARGUMENT",
+    "INVALID_OPERATION_ID",
+    "OPERATION_ALREADY_ACTIVE",
+    "IO_ERROR",
   ] as const;
 
   for (const code of safCodes) {
@@ -180,6 +202,349 @@ describe("mapSelectResultToFilePaths", () => {
       (err: unknown) => {
         assert.ok(err instanceof NativeBridgeError);
         assert.equal(err.code, "PROVIDER_ERROR");
+        return true;
+      }
+    );
+  });
+});
+
+describe("SAF file operations browser fallback", () => {
+  const cases: Array<{
+    name: string;
+    capability?: string;
+    run: () => Promise<unknown>;
+  }> = [
+    {
+      name: "saf.listFiles",
+      run: () => saf.listFiles({ treeUri: sampleDirectory.uri }),
+    },
+    {
+      name: "saf.createFile",
+      run: () => saf.createFile({ treeUri: sampleDirectory.uri, name: "a.txt" }),
+    },
+    {
+      name: "saf.writeUtf8",
+      run: () =>
+        saf.writeUtf8({
+          treeUri: sampleDirectory.uri,
+          fileUri: sampleFile.uri,
+          content: "hello",
+        }),
+    },
+    {
+      name: "saf.readUtf8",
+      run: () =>
+        saf.readUtf8({
+          treeUri: sampleDirectory.uri,
+          fileUri: sampleFile.uri,
+        }),
+    },
+    {
+      name: "saf.copyFile",
+      run: () =>
+        saf.copyFile({
+          treeUri: sampleDirectory.uri,
+          sourceFileUri: sampleFile.uri,
+          destinationName: "copy.txt",
+        }),
+    },
+    {
+      name: "saf.deleteFile",
+      run: () =>
+        saf.deleteFile({
+          treeUri: sampleDirectory.uri,
+          fileUri: sampleFile.uri,
+        }),
+    },
+    {
+      name: "saf.cancelSafOperation",
+      capability: "saf.cancelOperation",
+      run: () => saf.cancelSafOperation({ operationId: "op-1" }),
+    },
+  ];
+
+  for (const tc of cases) {
+    const expectedCapability = tc.capability ?? tc.name;
+    it(`${tc.name} rejects with UnsupportedInBrowserError`, async () => {
+      await assert.rejects(tc.run, (err: unknown) => {
+        assert.ok(err instanceof UnsupportedInBrowserError);
+        assert.equal(err.code, "UNSUPPORTED_IN_BROWSER");
+        assert.equal(err.capability, expectedCapability);
+        return true;
+      });
+    });
+  }
+});
+
+describe("createSafFileOpsBridge", () => {
+  it("forwards exact arguments and omits undefined optional fields", async () => {
+    const calls: Array<{ method: string; args: unknown }> = [];
+    const wrapper = createSafFileOpsBridge({
+      listFiles: async (opts) => {
+        calls.push({ method: "listFiles", args: opts });
+        return { ok: true, files: [sampleFile], errorCode: null, errorMessage: null };
+      },
+      createFile: async (opts) => {
+        calls.push({ method: "createFile", args: opts });
+        return { ok: true, file: sampleFile, errorCode: null, errorMessage: null };
+      },
+      writeUtf8: async (opts) => {
+        calls.push({ method: "writeUtf8", args: opts });
+        return {
+          ok: true,
+          uri: sampleFile.uri,
+          bytesWritten: 0,
+          sha256: "e3b0c442",
+          errorCode: null,
+          errorMessage: null,
+        };
+      },
+      readUtf8: async (opts) => {
+        calls.push({ method: "readUtf8", args: opts });
+        return {
+          ok: true,
+          uri: sampleFile.uri,
+          content: "hello",
+          bytesRead: 5,
+          sha256: "abc",
+          errorCode: null,
+          errorMessage: null,
+        };
+      },
+      copyFile: async (opts) => {
+        calls.push({ method: "copyFile", args: opts });
+        return {
+          ok: true,
+          status: "ok",
+          sourceUri: sampleFile.uri,
+          destination: sampleFile,
+          bytesCopied: 128,
+          sha256: "def",
+          partialCleanedUp: null,
+          errorCode: null,
+          errorMessage: null,
+        };
+      },
+      deleteFile: async (opts) => {
+        calls.push({ method: "deleteFile", args: opts });
+        return {
+          ok: true,
+          uri: sampleFile.uri,
+          deleted: true,
+          errorCode: null,
+          errorMessage: null,
+        };
+      },
+      cancelSafOperation: async (opts) => {
+        calls.push({ method: "cancelSafOperation", args: opts });
+        return { cancelled: true, operationId: opts.operationId };
+      },
+    });
+
+    const listed = await wrapper.listFiles({ treeUri: sampleDirectory.uri });
+    assert.equal(listed.ok, true);
+    assert.deepEqual(listed.files, [sampleFile]);
+
+    await wrapper.createFile({ treeUri: sampleDirectory.uri, name: "a.txt" });
+    await wrapper.createFile({
+      treeUri: sampleDirectory.uri,
+      name: "b.bin",
+      mimeType: "application/octet-stream",
+    });
+
+    // Empty string content must be forwarded verbatim
+    await wrapper.writeUtf8({
+      treeUri: sampleDirectory.uri,
+      fileUri: sampleFile.uri,
+      content: "",
+    });
+
+    await wrapper.readUtf8({
+      treeUri: sampleDirectory.uri,
+      fileUri: sampleFile.uri,
+    });
+    await wrapper.readUtf8({
+      treeUri: sampleDirectory.uri,
+      fileUri: sampleFile.uri,
+      maxBytes: 4096,
+      operationId: "read-1",
+    });
+
+    await wrapper.copyFile({
+      treeUri: sampleDirectory.uri,
+      sourceFileUri: sampleFile.uri,
+      destinationName: "copy-default.bin",
+    });
+    await wrapper.copyFile({
+      treeUri: sampleDirectory.uri,
+      sourceFileUri: sampleFile.uri,
+      destinationName: "copy-full.bin",
+      mimeType: "application/octet-stream",
+      bufferSize: 1024,
+      expectedSha256: "abc123",
+      operationId: "copy-1",
+    });
+
+    const deleted = await wrapper.deleteFile({
+      treeUri: sampleDirectory.uri,
+      fileUri: sampleFile.uri,
+    });
+    assert.equal(deleted.deleted, true);
+
+    const cancelled = await wrapper.cancelSafOperation({
+      operationId: "copy-1",
+    });
+    assert.deepEqual(cancelled, { cancelled: true, operationId: "copy-1" });
+
+    assert.deepEqual(calls, [
+      { method: "listFiles", args: { treeUri: sampleDirectory.uri } },
+      {
+        method: "createFile",
+        args: { treeUri: sampleDirectory.uri, name: "a.txt" },
+      },
+      {
+        method: "createFile",
+        args: {
+          treeUri: sampleDirectory.uri,
+          name: "b.bin",
+          mimeType: "application/octet-stream",
+        },
+      },
+      {
+        method: "writeUtf8",
+        args: {
+          treeUri: sampleDirectory.uri,
+          fileUri: sampleFile.uri,
+          content: "",
+        },
+      },
+      {
+        method: "readUtf8",
+        args: { treeUri: sampleDirectory.uri, fileUri: sampleFile.uri },
+      },
+      {
+        method: "readUtf8",
+        args: {
+          treeUri: sampleDirectory.uri,
+          fileUri: sampleFile.uri,
+          maxBytes: 4096,
+          operationId: "read-1",
+        },
+      },
+      {
+        method: "copyFile",
+        args: {
+          treeUri: sampleDirectory.uri,
+          sourceFileUri: sampleFile.uri,
+          destinationName: "copy-default.bin",
+        },
+      },
+      {
+        method: "copyFile",
+        args: {
+          treeUri: sampleDirectory.uri,
+          sourceFileUri: sampleFile.uri,
+          destinationName: "copy-full.bin",
+          mimeType: "application/octet-stream",
+          bufferSize: 1024,
+          expectedSha256: "abc123",
+          operationId: "copy-1",
+        },
+      },
+      {
+        method: "deleteFile",
+        args: { treeUri: sampleDirectory.uri, fileUri: sampleFile.uri },
+      },
+      { method: "cancelSafOperation", args: { operationId: "copy-1" } },
+    ]);
+  });
+
+  it("preserves structured native error/cancellation results verbatim", async () => {
+    const wrapper = createSafFileOpsBridge({
+      copyFile: async () => ({
+        ok: false,
+        status: "cancelled",
+        sourceUri: sampleFile.uri,
+        destination: null,
+        bytesCopied: 65536,
+        sha256: null,
+        partialCleanedUp: true,
+        errorCode: "CANCELLED",
+        errorMessage: "Streaming copy cancelled.",
+      }),
+      readUtf8: async () => ({
+        ok: false,
+        uri: sampleFile.uri,
+        content: null,
+        bytesRead: 0,
+        sha256: null,
+        errorCode: "OPERATION_ALREADY_ACTIVE",
+        errorMessage: "A SAF operation with this operationId is already active.",
+      }),
+    });
+
+    const copyRes = await wrapper.copyFile({
+      treeUri: sampleDirectory.uri,
+      sourceFileUri: sampleFile.uri,
+      destinationName: "out.bin",
+      operationId: "op-c",
+    });
+    assert.equal(copyRes.ok, false);
+    assert.equal(copyRes.status, "cancelled");
+    assert.equal(copyRes.partialCleanedUp, true);
+    assert.equal(copyRes.errorCode, "CANCELLED");
+
+    const dupRes = await wrapper.readUtf8({
+      treeUri: sampleDirectory.uri,
+      fileUri: sampleFile.uri,
+      operationId: "op-dup",
+    });
+    assert.equal(dupRes.ok, false);
+    assert.equal(dupRes.errorCode, "OPERATION_ALREADY_ACTIVE");
+  });
+
+  it("rejects with NOT_IMPLEMENTED when native plugin methods are missing", async () => {
+    const wrapper = createSafFileOpsBridge({});
+    await assert.rejects(
+      () => wrapper.listFiles({ treeUri: sampleDirectory.uri }),
+      (err: unknown) => {
+        assert.ok(err instanceof NativeBridgeError);
+        assert.equal(err.code, "NOT_IMPLEMENTED");
+        assert.equal(err.capability, "saf.listFiles");
+        return true;
+      }
+    );
+    await assert.rejects(
+      () => wrapper.cancelSafOperation({ operationId: "op-1" }),
+      (err: unknown) => {
+        assert.ok(err instanceof NativeBridgeError);
+        assert.equal(err.code, "NOT_IMPLEMENTED");
+        assert.equal(err.capability, "saf.cancelOperation");
+        return true;
+      }
+    );
+  });
+
+  it("deserializes native plugin rejections into typed NativeBridgeError", async () => {
+    const wrapper = createSafFileOpsBridge({
+      cancelSafOperation: async () => {
+        throw {
+          code: "INVALID_OPERATION_ID",
+          data: {
+            code: "INVALID_OPERATION_ID",
+            capability: "saf.cancelOperation",
+            message: "Missing or invalid operationId for cancelSafOperation.",
+          },
+        };
+      },
+    });
+
+    await assert.rejects(
+      () => wrapper.cancelSafOperation({ operationId: "" }),
+      (err: unknown) => {
+        assert.ok(err instanceof NativeBridgeError);
+        assert.equal(err.code, "INVALID_OPERATION_ID");
+        assert.equal(err.capability, "saf.cancelOperation");
         return true;
       }
     );

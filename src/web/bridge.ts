@@ -11,13 +11,55 @@ import {
 import {
   androidBridge,
   isAndroidNative,
+  type SafCancelOperationOptions,
+  type SafCancelOperationResult,
+  type SafCopyFileOptions,
+  type SafCopyFileResult,
+  type SafCopyStatus,
+  type SafCreateFileOptions,
+  type SafCreateFileResult,
+  type SafDeleteFileOptions,
+  type SafDeleteFileResult,
   type SafDirectoryInfo,
+  type SafFileEntry,
+  type SafFileErrorCode,
+  type SafListFilesOptions,
+  type SafListFilesResult,
+  type SafReadFileResult,
+  type SafReadUtf8Options,
   type SafReleaseResult,
   type SafSelectDirectoryResult,
   type SafValidationResult,
+  type SafWriteFileResult,
+  type SafWriteUtf8Options,
 } from "./native-bridge";
+
 import * as nodeUrl from "./node-shims/url";
 import * as qs from "./node-shims/querystring";
+
+export type {
+  SafCancelOperationOptions,
+  SafCancelOperationResult,
+  SafCopyFileOptions,
+  SafCopyFileResult,
+  SafCopyStatus,
+  SafCreateFileOptions,
+  SafCreateFileResult,
+  SafDeleteFileOptions,
+  SafDeleteFileResult,
+  SafDirectoryInfo,
+  SafFileEntry,
+  SafFileErrorCode,
+  SafListFilesOptions,
+  SafListFilesResult,
+  SafReadFileResult,
+  SafReadUtf8Options,
+  SafReleaseResult,
+  SafSelectDirectoryResult,
+  SafValidationResult,
+  SafWriteFileResult,
+  SafWriteUtf8Options,
+};
 
 declare const __APP_VERSION__: string;
 
@@ -276,6 +318,90 @@ export const saf = {
     throw new UnsupportedInBrowserError(
       "saf.releaseDirectoryPermission",
       "requires native Android Storage Access Framework permission management"
+    );
+  },
+
+  listFiles: async (
+    options: SafListFilesOptions
+  ): Promise<SafListFilesResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.listFiles(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.listFiles",
+      "requires native Android Storage Access Framework file operations"
+    );
+  },
+
+  createFile: async (
+    options: SafCreateFileOptions
+  ): Promise<SafCreateFileResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.createFile(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.createFile",
+      "requires native Android Storage Access Framework file operations"
+    );
+  },
+
+  writeUtf8: async (
+    options: SafWriteUtf8Options
+  ): Promise<SafWriteFileResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.writeUtf8(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.writeUtf8",
+      "requires native Android Storage Access Framework file operations"
+    );
+  },
+
+  readUtf8: async (
+    options: SafReadUtf8Options
+  ): Promise<SafReadFileResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.readUtf8(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.readUtf8",
+      "requires native Android Storage Access Framework file operations"
+    );
+  },
+
+  copyFile: async (
+    options: SafCopyFileOptions
+  ): Promise<SafCopyFileResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.copyFile(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.copyFile",
+      "requires native Android Storage Access Framework file operations"
+    );
+  },
+
+  deleteFile: async (
+    options: SafDeleteFileOptions
+  ): Promise<SafDeleteFileResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.deleteFile(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.deleteFile",
+      "requires native Android Storage Access Framework file operations"
+    );
+  },
+
+  cancelSafOperation: async (
+    options: SafCancelOperationOptions
+  ): Promise<SafCancelOperationResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.cancelSafOperation(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.cancelOperation",
+      "requires native Android Storage Access Framework file operations"
     );
   },
 };

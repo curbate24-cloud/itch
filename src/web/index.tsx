@@ -35,6 +35,14 @@ import { itchPlatform } from "web/platform";
 import { ButlerUnavailableError } from "web/errors";
 import { androidBridge, isAndroidNative } from "web/native-bridge";
 import { configureNativeShell, hideNativeSplash } from "web/native-shell";
+import { saf } from "web/bridge";
+
+// TEMPORARY (Phase 3F.2 verification): expose the real exported `saf` bridge
+// only in non-production builds for WebView DevTools testing. Compiled out
+// completely when `NODE_ENV === "production"`. Remove after Phase 3F.2 sign-off.
+if (process.env.NODE_ENV !== "production" && typeof window !== "undefined") {
+  (window as unknown as { __safTest?: typeof saf }).__safTest = saf;
+}
 
 declare const __APP_VERSION__: string;
 
