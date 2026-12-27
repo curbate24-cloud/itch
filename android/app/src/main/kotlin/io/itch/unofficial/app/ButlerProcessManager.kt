@@ -1,6 +1,7 @@
 package io.itch.unofficial.app
 
 import android.content.Context
+import android.os.Build
 import android.os.Process as AndroidProcess
 import android.util.Log
 import org.json.JSONArray
@@ -145,17 +146,9 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         var stdoutThread: Thread? = null
         var stderrThread: Thread? = null
 
-        fun safeExitCode(): Int? = try {
-            process.exitValue()
-        } catch (_: IllegalThreadStateException) {
-            null
-        }
+        fun safeExitCode(): Int? = ProcessCompat.safeExitCode(process)
 
-        fun isProcessAlive(): Boolean = try {
-            process.isAlive
-        } catch (_: Throwable) {
-            safeExitCode() == null
-        }
+        fun isProcessAlive(): Boolean = ProcessCompat.isAlive(process)
 
         fun recordStderr(line: String) {
             synchronized(stderrLines) {
@@ -542,7 +535,12 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
                 Log.w(TAG, "Meta.Shutdown RPC failed during stop(): ${t.message}")
             }
 
-            val exitedGracefully = target.process.waitFor(DEFAULT_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            val exitedGracefully = try {
+                ProcessCompat.waitFor(target.process, DEFAULT_SHUTDOWN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
             if (exitedGracefully) {
                 val exit = target.safeExitCode()
                 synchronized(stateLock) {
@@ -552,14 +550,22 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
             } else {
                 val wasAliveBeforeKill = target.isProcessAlive()
                 val killStartNs = System.nanoTime()
-                if (wasAliveBeforeKill) {
-                    target.process.destroyForcibly()
+                val terminationMethod = if (wasAliveBeforeKill) {
+                    ProcessCompat.terminateForcibly(target.process)
+                } else {
+                    ProcessCompat.TerminationMethod.NOT_NEEDED
                 }
-                target.process.waitFor(5_000L, TimeUnit.MILLISECONDS)
+                val exitedAfterKill = try {
+                    ProcessCompat.waitFor(target.process, 5_000L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    !target.isProcessAlive()
+                }
                 val killElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - killStartNs)
                 val exit = target.safeExitCode()
                 val reason = when {
                     !wasAliveBeforeKill -> "exited_before_forced_kill"
+                    !exitedAfterKill -> "termination_timeout"
                     exit != null && exit != 0 -> "forced_kill_after_shutdown_timeout"
                     else -> "forced_kill_zero_exit_anomaly"
                 }
@@ -569,8 +575,9 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
                 }
                 Log.w(
                     TAG,
-                    "Forced kill on Butler (gen=${target.generation}, pid=${target.pid}, " +
-                        "wasAliveBeforeKill=$wasAliveBeforeKill, elapsedMs=$killElapsedMs, exitCode=$exit, reason=$reason)"
+                    "Terminated Butler (gen=${target.generation}, pid=${target.pid}, " +
+                        "method=${terminationMethod.wireValue}, wasAliveBeforeKill=$wasAliveBeforeKill, " +
+                        "exitedAfterKill=$exitedAfterKill, elapsedMs=$killElapsedMs, exitCode=$exit, reason=$reason)"
                 )
             }
         } else {
@@ -843,11 +850,14 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
     private fun waitBriefExitCode(managed: ManagedProcess): Int? {
         managed.safeExitCode()?.let { return it }
         return try {
-            if (managed.process.waitFor(500L, TimeUnit.MILLISECONDS)) {
+            if (ProcessCompat.waitFor(managed.process, 500L, TimeUnit.MILLISECONDS)) {
                 managed.safeExitCode()
             } else {
                 null
             }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
         } catch (_: Throwable) {
             null
         }
@@ -955,9 +965,9 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         managed.closed = true
         failAllPending(managed, CODE_UNAVAILABLE, "Butler daemon stopped ($reason).")
         if (managed.isProcessAlive()) {
-            managed.process.destroyForcibly()
+            ProcessCompat.terminateForcibly(managed.process)
             try {
-                managed.process.waitFor(3_000L, TimeUnit.MILLISECONDS)
+                ProcessCompat.waitFor(managed.process, 3_000L, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
             }
@@ -972,6 +982,114 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
             managed.stdoutThread?.join(1_000L)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+        }
+    }
+}
+
+/**
+ * API-24-compatible helpers for [java.lang.Process] lifecycle operations.
+ *
+ * `minSdkVersion` is 24, while `Process.isAlive()`, timed `Process.waitFor(long, TimeUnit)`,
+ * and `Process.destroyForcibly()` were introduced in Android API 26 (Android 8.0 / Oreo).
+ *
+ * Termination semantics:
+ * - On API 26+: [terminateForcibly] calls [Process.destroyForcibly] (forced kill).
+ * - On API 24–25: [Process.destroyForcibly] does not exist in the public Android SDK, so
+ *   [terminateForcibly] falls back to [Process.destroy]. `destroy()` is NOT equivalent to
+ *   `destroyForcibly()`: it requests termination via the OS process handle and may not stop a
+ *   child process that ignores or blocks graceful termination signals. Callers therefore always
+ *   follow termination with bounded [waitFor], stream closure, and bounded IO-thread joins.
+ *   Reflection-based `Process.sendSignal(pid, SIGNAL_KILL)` is intentionally NOT used because
+ *   of PID-reuse race risk and reliance on private `Process` fields.
+ */
+internal object ProcessCompat {
+    const val INITIAL_POLL_INTERVAL_MS = 10L
+    const val MAX_POLL_INTERVAL_MS = 50L
+
+    enum class TerminationMethod(val wireValue: String) {
+        NOT_NEEDED("not_needed"),
+        DESTROY_FORCIBLY("destroyForcibly"),
+        DESTROY_FALLBACK("destroy_api24_fallback"),
+    }
+
+    fun safeExitCode(process: Process): Int? = try {
+        process.exitValue()
+    } catch (_: IllegalThreadStateException) {
+        null
+    }
+
+    fun isAlive(process: Process): Boolean = safeExitCode(process) == null
+
+    @Throws(InterruptedException::class)
+    fun waitFor(process: Process, timeout: Long, unit: TimeUnit): Boolean {
+        val clampedTimeout = timeout.coerceAtLeast(0L)
+        if (safeExitCode(process) != null) {
+            return true
+        }
+        val timeoutNs = unit.toNanos(clampedTimeout)
+        if (timeoutNs <= 0L) {
+            return false
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            process.waitFor(timeoutNs, TimeUnit.NANOSECONDS)
+        } else {
+            waitForWithPolling(process, timeoutNs)
+        }
+    }
+
+    /**
+     * Bounded monotonic backoff polling fallback for API 24–25.
+     *
+     * Avoids leaking uninterruptible waiter threads and avoids busy loops by backing off from
+     * [INITIAL_POLL_INTERVAL_MS] up to [MAX_POLL_INTERVAL_MS], clamped to the remaining deadline.
+     * Preserves standard Java interruption semantics by throwing [InterruptedException].
+     */
+    @Throws(InterruptedException::class)
+    internal fun waitForWithPolling(
+        process: Process,
+        timeoutNs: Long,
+        nanoTime: () -> Long = System::nanoTime,
+        sleeper: (Long) -> Unit = Thread::sleep,
+    ): Boolean {
+        if (safeExitCode(process) != null) {
+            return true
+        }
+        if (timeoutNs <= 0L) {
+            return false
+        }
+        val deadlineNs = nanoTime() + timeoutNs
+        var sleepMs = INITIAL_POLL_INTERVAL_MS
+        while (true) {
+            if (Thread.interrupted()) {
+                throw InterruptedException("Interrupted while waiting for process exit.")
+            }
+            val remainingNs = deadlineNs - nanoTime()
+            if (remainingNs <= 0L) {
+                return safeExitCode(process) != null
+            }
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(remainingNs).coerceAtLeast(1L)
+            sleeper(sleepMs.coerceAtMost(remainingMs))
+            if (safeExitCode(process) != null) {
+                return true
+            }
+            sleepMs = (sleepMs * 2L).coerceAtMost(MAX_POLL_INTERVAL_MS)
+        }
+    }
+
+    /**
+     * Terminates [process] using [Process.destroyForcibly] on API 26+ and falls back to
+     * [Process.destroy] on API 24–25 where `destroyForcibly()` is unavailable.
+     */
+    fun terminateForcibly(process: Process): TerminationMethod {
+        if (!isAlive(process)) {
+            return TerminationMethod.NOT_NEEDED
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            process.destroyForcibly()
+            TerminationMethod.DESTROY_FORCIBLY
+        } else {
+            process.destroy()
+            TerminationMethod.DESTROY_FALLBACK
         }
     }
 }
