@@ -227,13 +227,61 @@ test("createForegroundResumer checks health, restarts if unhealthy, and refreshe
   assert.equal(await resumer(), "restarted");
   assert.equal(restarts, 1);
   assert.equal(refreshes, 2);
+
+  // Unauthenticated resume checks health without refreshing downloads.
+  let unauthRefreshes = 0;
+  let releaseHealth!: (v: { ok: boolean }) => void;
+  let failedErr: unknown = null;
+  const unauthResumer = createForegroundResumer({
+    healthCheck: () =>
+      new Promise((resolve) => {
+        releaseHealth = resolve;
+      }),
+    restartButler: async () => {
+      throw new Error("restart boom");
+    },
+    isAuthenticated: () => false,
+    refreshDownloads: () => {
+      unauthRefreshes += 1;
+    },
+    onError: (err) => {
+      failedErr = err;
+    },
+  });
+  const firstPending = unauthResumer();
+  assert.equal(await unauthResumer(), "skipped");
+  releaseHealth({ ok: true });
+  assert.equal(await firstPending, "healthy");
+  assert.equal(unauthRefreshes, 0);
+
+  // Failed restart surfaces error cleanly without throwing.
+  const failingResumer = createForegroundResumer({
+    healthCheck: async () => ({ ok: false }),
+    restartButler: async () => {
+      throw new Error("butler offline");
+    },
+    isAuthenticated: () => true,
+    refreshDownloads: () => {
+      unauthRefreshes += 1;
+    },
+    onError: (err) => {
+      failedErr = err;
+    },
+  });
+  assert.equal(await failingResumer(), "failed");
+  assert.equal(failedErr instanceof Error ? failedErr.message : "", "butler offline");
 });
 
-test("Android download reactor handles operations, logout cleanup, and ignores stale post-logout RPCs", async () => {
+test("Android download reactor handles operations, active drive logout cancel, and ignores stale post-logout RPCs", async () => {
   resetAuthEpochForTests();
   resetDownloadReactorStateForTests();
 
   let resolveDelayedList: ((value: any) => void) | null = null;
+  let resolveDrive: ((value: any) => void) | null = null;
+  let markDriveStarted!: () => void;
+  const driveStarted = new Promise<void>((resolve) => {
+    markDriveStarted = resolve;
+  });
   const rpcCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   const cancelledIds: string[] = [];
 
@@ -246,10 +294,20 @@ test("Android download reactor handles operations, logout cleanup, and ignores s
           resolveDelayedList!(resolve);
         });
       }
+      if (method === "Downloads.Drive") {
+        markDriveStarted();
+        return new Promise((resolve) => {
+          resolveDrive = resolve;
+        });
+      }
       return { downloads: [] };
     },
     butlerCancel: async (requestId) => {
       cancelledIds.push(requestId);
+      if (resolveDrive) {
+        resolveDrive({});
+        resolveDrive = null;
+      }
       return { cancelled: true, requestId };
     },
     addNotificationListener: async () => ({ remove: async () => {} }),
@@ -258,7 +316,7 @@ test("Android download reactor handles operations, logout cleanup, and ignores s
 
   const watcher = new Watcher(new Logger());
   registerAndroidDownloadReactors(watcher, deps);
-  const { store, dispatched } = createFakeStore({ setupDone: true, hasProfile: true });
+  const { store, state, dispatched } = createFakeStore({ setupDone: true, hasProfile: true });
 
   const dispatchAction = async (action: any) => {
     const handlers = watcher.reactors[action.type] ?? [];
@@ -279,6 +337,11 @@ test("Android download reactor handles operations, logout cleanup, and ignores s
   assert.ok(methods.includes("Downloads.ClearFinished"));
   assert.ok(methods.includes("Downloads.List"));
 
+  // Start an active Downloads.Drive call, then verify logout cancels it.
+  state.downloads.paused = false;
+  const activeDrive = dispatchAction(actions.setDownloadsPaused({ paused: false }));
+  await driveStarted;
+
   // Late response after logout must be discarded by authEpoch fencing.
   let lateResolve!: (value: any) => void;
   resolveDelayedList = (res) => {
@@ -288,6 +351,7 @@ test("Android download reactor handles operations, logout cleanup, and ignores s
   const pendingRefresh = dispatchAction(actions.refreshDownloads({}));
   advanceAuthEpoch();
   await resetDownloadsOnLogout(store, deps);
+  await activeDrive;
   lateResolve({ downloads: [{ id: "stale-download" }] });
   await pendingRefresh;
 
@@ -296,5 +360,5 @@ test("Android download reactor handles operations, logout cleanup, and ignores s
     .filter((a) => a.type === actions.downloadsListed({ downloads: [] }).type);
   assert.equal(listedAfterLogout.length, 1);
   assert.deepEqual(listedAfterLogout[0].payload.downloads, []);
-  assert.deepEqual(cancelledIds, []);
+  assert.deepEqual(cancelledIds, ["drive-req-1"]);
 });

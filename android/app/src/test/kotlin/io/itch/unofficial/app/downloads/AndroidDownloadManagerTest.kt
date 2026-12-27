@@ -497,8 +497,14 @@ class AndroidDownloadManagerTest {
 
     @Test
     fun cancelAllForLogout_andClearFinished_workCleanly() {
-        val payload = "data".toByteArray()
-        val staging = InMemoryStagingStore(mutableMapOf("g/a.zip" to payload))
+        val payload = ByteArray(4096) { 5 }
+        val staging = InMemoryStagingStore(
+            mutableMapOf(
+                "g/a.zip" to payload,
+                "g/b.zip" to payload,
+            )
+        )
+        lateinit var manager: AndroidDownloadManager
         val exporter = object : AndroidDownloadManager.SafExporter {
             override fun exportStream(
                 treeUri: String,
@@ -509,15 +515,45 @@ class AndroidDownloadManagerTest {
                 expectedSha256: String?,
                 isCancelled: () -> Boolean,
                 onProgress: (bytesCopied: Long) -> Unit,
-            ): AndroidDownloadManager.SafExportOutcome =
-                AndroidDownloadManager.SafExportOutcome(
+            ): AndroidDownloadManager.SafExportOutcome {
+                if (destinationName == "b.zip") {
+                    val (cancelled, copied, sha) = copyStreamWithDigest(
+                        input = input,
+                        bufferSize = bufferSize,
+                        isCancelled = isCancelled,
+                        onProgress = { bytes ->
+                            if (bytes >= 1024L) {
+                                assertEquals(1, manager.cancelAllForLogout())
+                            }
+                            onProgress(bytes)
+                        },
+                    )
+                    return if (cancelled) {
+                        AndroidDownloadManager.SafExportOutcome(
+                            ok = false,
+                            cancelled = true,
+                            bytesCopied = copied,
+                            partialCleanedUp = true,
+                            errorCode = SafFileOperations.CODE_CANCELLED,
+                        )
+                    } else {
+                        AndroidDownloadManager.SafExportOutcome(
+                            ok = true,
+                            bytesCopied = copied,
+                            sha256 = sha,
+                            destinationUri = "$treeUri/b",
+                        )
+                    }
+                }
+                return AndroidDownloadManager.SafExportOutcome(
                     ok = true,
                     bytesCopied = payload.size.toLong(),
                     sha256 = sha256Hex(payload),
                     destinationUri = "$treeUri/doc",
                 )
+            }
         }
-        val manager = AndroidDownloadManager(staging, exporter, FakeStorageProbe())
+        manager = AndroidDownloadManager(staging, exporter, FakeStorageProbe(), bufferSizeBytes = 1024)
 
         val done = manager.exportStagedFileToSaf(
             AndroidDownloadManager.ExportRequest(
@@ -529,8 +565,20 @@ class AndroidDownloadManagerTest {
         )
         assertEquals(AndroidDownloadManager.DownloadPhase.COMPLETED, done.phase)
         assertEquals(0, manager.cancelAllForLogout())
-        assertEquals(1, manager.listDownloads().size)
-        assertEquals(1, manager.clearFinished())
+
+        val cancelledOnLogout = manager.exportStagedFileToSaf(
+            AndroidDownloadManager.ExportRequest(
+                downloadId = "dl-logout",
+                stagedRelativePath = "g/b.zip",
+                treeUri = "content://example/tree/games",
+                destinationName = "b.zip",
+            )
+        )
+        assertEquals(AndroidDownloadManager.DownloadPhase.CANCELLED, cancelledOnLogout.phase)
+        assertEquals(true, cancelledOnLogout.partialCleanedUp)
+
+        assertEquals(2, manager.listDownloads().size)
+        assertEquals(2, manager.clearFinished())
         assertEquals(0, manager.listDownloads().size)
     }
 }
