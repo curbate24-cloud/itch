@@ -73,17 +73,64 @@ jobs:
       - name: Setup Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build debug & integrated androidTest APKs (requiring verified libbutler.so)
+      - name: Prepare Gradle wrapper and Phase 3G.2B log directory
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon
+          mkdir -p oauth-phase-3g2b-logs
 
-      - name: Upload debug & androidTest APK artifacts
+      - name: Compile debug Kotlin sources
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:compileDebugKotlin --no-daemon 2>&1 | tee oauth-phase-3g2b-logs/01-compileDebugKotlin.log
+
+      - name: Compile debug unit test Kotlin sources
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:compileDebugUnitTestKotlin --no-daemon 2>&1 | tee oauth-phase-3g2b-logs/02-compileDebugUnitTestKotlin.log
+
+      - name: Run OAuth JVM unit tests (OAuthFoundationTest and OAuthIntegrationTest)
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest --tests "io.itch.unofficial.app.oauth.*" --no-daemon 2>&1 | tee oauth-phase-3g2b-logs/03-testDebugUnitTest-oauth.log
+
+      - name: Compile debug androidTest Kotlin sources (includes OAuthEncryptedStoreTest compilation only)
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon 2>&1 | tee oauth-phase-3g2b-logs/04-compileDebugAndroidTestKotlin.log
+
+      - name: Run Android Lint (debug)
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:lintDebug --no-daemon 2>&1 | tee oauth-phase-3g2b-logs/05-lintDebug.log
+
+      - name: Build debug & integrated androidTest APKs (requiring verified libbutler.so)
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3g2b-logs/06-assembleDebug.log
+
+      - name: Upload Phase 3G.2B APKs, JUnit XML, lint reports, and Gradle logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: itch-unofficial-android-debug
+          name: itch-android-oauth-phase-3g2b
           path: |
             android/app/build/outputs/apk/debug/app-debug.apk
             android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-          if-no-files-found: error
+            android/app/build/test-results/testDebugUnitTest/**
+            android/app/build/reports/tests/testDebugUnitTest/**
+            android/app/build/reports/lint-results-debug.*
+            android/oauth-phase-3g2b-logs/**
+          if-no-files-found: warn
