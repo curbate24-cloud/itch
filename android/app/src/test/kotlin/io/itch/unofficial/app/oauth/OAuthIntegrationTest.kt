@@ -485,7 +485,7 @@ class OAuthIntegrationTest {
     }
 
     @Test
-    fun invalidAndMismatchedCallbacks_doNotConsumeValidPendingSession() {
+    fun malformedCallbackUri_returnsInvalidCallbackWithoutConsumingPendingSession() {
         val config = AndroidOAuthConfig.defaultConfig().oauthConfig
         val store = InMemoryPendingStore()
         val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
@@ -498,7 +498,7 @@ class OAuthIntegrationTest {
         val originalRecord = store.record
         assertNotNull(originalRecord)
 
-        // 1. Unrelated scheme/host/path rejected by router before reaching session manager.
+        // Unrelated scheme/host/path rejected by router before reaching session manager.
         assertEquals(
             OAuthCallbackRouter.RouteDecision.Ignore,
             router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, "itch://oauth-callback?code=evil&state=$validState"),
@@ -506,34 +506,98 @@ class OAuthIntegrationTest {
         assertEquals(OAuthPhase.PENDING, manager.getStatus().phase)
         assertEquals(originalRecord, store.record)
 
-        // 2. Malformed UTF-8 callback rejected without consuming PENDING session.
-        val badUtf8 = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=%C3&state=$validState")
-        assertEquals(OAuthPhase.PENDING, badUtf8.phase)
-        assertEquals(OAuthErrorCode.INVALID_CALLBACK.wireCode, badUtf8.errorCode)
+        val malformedUris = listOf(
+            "${AndroidOAuthConfig.REDIRECT_URI}?code=%C3&state=$validState",              // truncated UTF-8
+            "${AndroidOAuthConfig.REDIRECT_URI}?code=a&state=$validState#frag",          // disallowed fragment
+            "${AndroidOAuthConfig.REDIRECT_URI}?code=a&code=b&state=$validState",        // duplicate code
+            "${AndroidOAuthConfig.REDIRECT_URI}?code=a&error=access_denied&state=$validState", // code + error
+        )
+        for (uri in malformedUris) {
+            val rejected = manager.handleCallbackUri(uri)
+            assertEquals(OAuthPhase.PENDING, rejected.phase)
+            assertEquals(OAuthErrorCode.INVALID_CALLBACK.wireCode, rejected.errorCode)
+            assertEquals(originalRecord, store.record)
+        }
+        assertEquals(0, transport.callCount.get())
+
+        // Legitimate callback still succeeds exactly once and clears storage.
+        val completed = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=real-code&state=$validState")
+        assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
+        assertNull(completed.errorCode)
+        assertNull(completed.errorMessage)
+        assertEquals(1, transport.callCount.get())
+        assertNull(store.record)
+    }
+
+    @Test
+    fun missingCodeAndMissingStateCallbacks_doNotConsumeValidPendingSession() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val manager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+
+        val start = manager.startSession()
+        val validState = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        val originalRecord = store.record
+        assertNotNull(originalRecord)
+
+        // Structurally valid callback with valid state but missing code -> OAUTH_MISSING_CODE.
+        val missingCode = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?state=$validState")
+        assertEquals(OAuthPhase.PENDING, missingCode.phase)
+        assertEquals(OAuthErrorCode.MISSING_CODE.wireCode, missingCode.errorCode)
         assertEquals(originalRecord, store.record)
 
-        // 3. Wrong state on code callback rejected without consuming PENDING session.
+        // Structurally valid callback with valid state and blank code -> OAUTH_MISSING_CODE.
+        val blankCode = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=&state=$validState")
+        assertEquals(OAuthPhase.PENDING, blankCode.phase)
+        assertEquals(OAuthErrorCode.MISSING_CODE.wireCode, blankCode.errorCode)
+        assertEquals(originalRecord, store.record)
+
+        // Structurally valid callback missing state -> OAUTH_MISSING_STATE.
+        val missingState = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=orphan-code")
+        assertEquals(OAuthPhase.PENDING, missingState.phase)
+        assertEquals(OAuthErrorCode.MISSING_STATE.wireCode, missingState.errorCode)
+        assertEquals(originalRecord, store.record)
+        assertEquals(0, transport.callCount.get())
+
+        // Legitimate callback still succeeds exactly once and clears storage.
+        val completed = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=real-code&state=$validState")
+        assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
+        assertNull(completed.errorCode)
+        assertNull(completed.errorMessage)
+        assertEquals(1, transport.callCount.get())
+        assertNull(store.record)
+    }
+
+    @Test
+    fun stateMismatchedCallbacks_returnStateMismatchWithoutConsumingPendingSession() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val manager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+
+        val start = manager.startSession()
+        val validState = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        val originalRecord = store.record
+        assertNotNull(originalRecord)
+
+        // Wrong state on code callback rejected without consuming PENDING session.
         val wrongState = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=evil&state=wrong-state")
         assertEquals(OAuthPhase.PENDING, wrongState.phase)
         assertEquals(OAuthErrorCode.STATE_MISMATCH.wireCode, wrongState.errorCode)
         assertEquals(originalRecord, store.record)
 
-        // 4. Spoofed access_denied with wrong state rejected without consuming PENDING session.
+        // Spoofed access_denied with wrong state rejected without consuming PENDING session.
         val spoofedCancel = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?error=access_denied&state=wrong")
         assertEquals(OAuthPhase.PENDING, spoofedCancel.phase)
         assertEquals(OAuthErrorCode.STATE_MISMATCH.wireCode, spoofedCancel.errorCode)
         assertEquals(originalRecord, store.record)
-
-        // 5. Missing code rejected without consuming PENDING session.
-        val missingCode = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?state=$validState")
-        assertEquals(OAuthPhase.PENDING, missingCode.phase)
-        assertEquals(OAuthErrorCode.INVALID_CALLBACK.wireCode, missingCode.errorCode)
-        assertEquals(originalRecord, store.record)
         assertEquals(0, transport.callCount.get())
 
-        // 6. Real callback still succeeds exactly once and clears storage.
-        val realCallback = "${AndroidOAuthConfig.REDIRECT_URI}?code=real-code&state=$validState"
-        val completed = manager.handleCallbackUri(realCallback)
+        // Legitimate callback still succeeds exactly once and clears storage.
+        val completed = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=real-code&state=$validState")
         assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
         assertNull(completed.errorCode)
         assertNull(completed.errorMessage)

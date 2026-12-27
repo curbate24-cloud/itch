@@ -73,68 +73,79 @@ jobs:
       - name: Setup Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare Gradle wrapper and Phase 3G.3 log directory
+      - name: Prepare Gradle wrapper and Phase 3G.3.1 log directory
         working-directory: android
         run: |
           chmod +x gradlew
-          mkdir -p oauth-phase-3g3-logs
+          mkdir -p oauth-phase-3g31-logs
 
       - name: Compile debug Kotlin sources
+        id: compile_kotlin
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugKotlin --no-daemon 2>&1 | tee oauth-phase-3g3-logs/01-compileDebugKotlin.log
+          ./gradlew :app:compileDebugKotlin --no-daemon 2>&1 | tee oauth-phase-3g31-logs/01-compileDebugKotlin.log
 
       - name: Compile debug unit test Kotlin sources
+        id: compile_unit_tests
+        if: ${{ !cancelled() && steps.compile_kotlin.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugUnitTestKotlin --no-daemon 2>&1 | tee oauth-phase-3g3-logs/02-compileDebugUnitTestKotlin.log
+          ./gradlew :app:compileDebugUnitTestKotlin --no-daemon 2>&1 | tee oauth-phase-3g31-logs/02-compileDebugUnitTestKotlin.log
 
       - name: Run all debug JVM unit tests (OAuthFoundationTest, OAuthIntegrationTest, ButlerProcessCompatTest)
+        id: unit_tests
+        if: ${{ !cancelled() && steps.compile_unit_tests.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:testDebugUnitTest --no-daemon 2>&1 | tee oauth-phase-3g3-logs/03-testDebugUnitTest.log
+          ./gradlew :app:testDebugUnitTest --no-daemon 2>&1 | tee oauth-phase-3g31-logs/03-testDebugUnitTest.log
 
       # Note: Emulator instrumentation tests (connectedDebugAndroidTest) are NOT executed in this
       # workflow because no reliable KVM/emulator runner configuration is verified here.
       # OAuthEncryptedStoreTest and OAuthCallbackLifecycleTest are compiled and packaged into
       # app-debug-androidTest.apk for physical-device or emulator execution.
       - name: Compile debug androidTest Kotlin sources (includes OAuthEncryptedStoreTest and OAuthCallbackLifecycleTest compilation only)
+        id: compile_android_test
+        if: ${{ !cancelled() && steps.compile_kotlin.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon 2>&1 | tee oauth-phase-3g3-logs/04-compileDebugAndroidTestKotlin.log
+          ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon 2>&1 | tee oauth-phase-3g31-logs/04-compileDebugAndroidTestKotlin.log
 
       - name: Run Android Lint (debug)
+        id: lint_debug
+        if: ${{ !cancelled() && steps.compile_kotlin.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:lintDebug --no-daemon 2>&1 | tee oauth-phase-3g3-logs/05-lintDebug.log
+          ./gradlew :app:lintDebug --no-daemon 2>&1 | tee oauth-phase-3g31-logs/05-lintDebug.log
 
       - name: Build debug & integrated androidTest APKs (requiring verified libbutler.so)
+        id: assemble_apks
+        if: ${{ !cancelled() && steps.compile_kotlin.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3g3-logs/06-assembleDebug.log
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3g31-logs/06-assembleDebug.log
 
-      - name: Upload Phase 3G.3 APKs, JUnit XML, lint reports, and Gradle logs
+      - name: Upload Phase 3G.3.1 APKs, JUnit XML, lint reports, and Gradle logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: itch-android-oauth-phase-3g3
+          name: itch-android-oauth-phase-3g31
           path: |
             android/app/build/outputs/apk/debug/app-debug.apk
             android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             android/app/build/test-results/testDebugUnitTest/**
             android/app/build/reports/tests/testDebugUnitTest/**
             android/app/build/reports/lint-results-debug.*
-            android/oauth-phase-3g3-logs/**
+            android/oauth-phase-3g31-logs/**
           if-no-files-found: warn
