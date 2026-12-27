@@ -3,6 +3,9 @@ package io.itch.unofficial.app.oauth
 import java.io.ByteArrayOutputStream
 import java.net.URI
 import java.net.URISyntaxException
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 
 /**
@@ -267,12 +270,13 @@ object OAuthCallbackValidator {
     }
 
     /**
-     * Strict RFC 3986 percent-decoder. Rejects malformed `%` sequences and does not turn `+`
-     * into spaces unless encoded as `%20` (Wait: allow `+` literally since Base64/OAuth values
-     * may treat `+` literally or as unencoded char; control chars are rejected after decoding).
+     * Strict RFC 3986 percent-decoder. Rejects malformed `%` sequences, lone UTF-16 surrogates,
+     * and malformed or truncated UTF-8 byte sequences (using [CodingErrorAction.REPORT]).
      */
     private fun decodePercentStrict(input: String): String? {
-        if (!input.contains('%')) return input
+        if (!input.contains('%')) {
+            return if (hasLoneSurrogate(input)) null else input
+        }
         val out = ByteArrayOutputStream(input.length)
         var i = 0
         while (i < input.length) {
@@ -285,16 +289,34 @@ object OAuthCallbackValidator {
                 out.write((hi shl 4) or lo)
                 i += 3
             } else {
-                val utf8 = ch.toString().toByteArray(Charsets.UTF_8)
+                val cp = Character.codePointAt(input, i)
+                val charCount = Character.charCount(cp)
+                if (Character.isSurrogate(ch) && charCount == 1) return null
+                val utf8 = input.substring(i, i + charCount).toByteArray(Charsets.UTF_8)
                 out.write(utf8, 0, utf8.size)
-                i += 1
+                i += charCount
             }
         }
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
         return try {
-            out.toString(Charsets.UTF_8.name())
-        } catch (_: Exception) {
+            decoder.decode(ByteBuffer.wrap(out.toByteArray())).toString()
+        } catch (_: CharacterCodingException) {
             null
         }
+    }
+
+    private fun hasLoneSurrogate(value: String): Boolean {
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            val cp = Character.codePointAt(value, i)
+            val charCount = Character.charCount(cp)
+            if (Character.isSurrogate(ch) && charCount == 1) return true
+            i += charCount
+        }
+        return false
     }
 
     private fun hexValue(ch: Char): Int = when (ch) {

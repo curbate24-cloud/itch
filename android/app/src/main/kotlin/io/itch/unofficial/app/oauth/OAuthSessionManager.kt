@@ -50,10 +50,11 @@ class OAuthSessionManager(
     /**
      * Starts a new OAuth PKCE session and returns the native-only authorization URL.
      *
-     * Rejects with [IllegalStateException] carrying [OAuthErrorCode.ALREADY_IN_PROGRESS]
-     * if a non-expired session is active and [forceReplace] is false.
+     * Rejects with [OAuthSessionException] carrying [OAuthErrorCode.ALREADY_IN_PROGRESS]
+     * if a non-expired [OAuthPhase.PENDING] session is active and [forceReplace] is false,
+     * or unconditionally while an exchange is in [OAuthPhase.EXCHANGING].
      */
-    @Throws(OAuthConfigurationException::class, OAuthStorageException::class)
+    @Throws(OAuthConfigurationException::class, OAuthStorageException::class, OAuthSessionException::class)
     fun startSession(forceReplace: Boolean = false): OAuthStartResult {
         OAuthCallbackValidator.validateConfig(config)
 
@@ -68,10 +69,10 @@ class OAuthSessionManager(
                     "An OAuth sign-in session is already in progress.",
                 )
             }
-            if (currentStatus.phase == OAuthPhase.EXCHANGING && !forceReplace) {
+            if (currentStatus.phase == OAuthPhase.EXCHANGING) {
                 throw OAuthSessionException(
                     OAuthErrorCode.ALREADY_IN_PROGRESS,
-                    "An OAuth sign-in exchange is currently in progress.",
+                    "Cannot replace an OAuth sign-in session while an exchange is in progress.",
                 )
             }
 

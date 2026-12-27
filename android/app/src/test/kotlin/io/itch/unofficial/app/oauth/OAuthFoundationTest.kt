@@ -608,6 +608,136 @@ class OAuthFoundationTest {
     }
 
     @Test
+    fun validator_rejectsMalformedAndTruncatedUtf8Sequences() {
+        val malformedUris = listOf(
+            "testapp://oauth/callback?code=%FF&state=ok",            // invalid single byte
+            "testapp://oauth/callback?code=abc%FFdef&state=ok",      // embedded invalid byte
+            "testapp://oauth/callback?code=a&state=%FF",             // invalid byte in state
+            "testapp://oauth/callback?code=%C3&state=ok",            // truncated 2-byte UTF-8
+            "testapp://oauth/callback?code=%E0%A0&state=ok",         // truncated 3-byte UTF-8
+            "testapp://oauth/callback?code=%F0%90%80&state=ok",      // truncated 4-byte UTF-8
+            "testapp://oauth/callback?code=%C0%AF&state=ok",         // overlong 2-byte sequence
+            "testapp://oauth/callback?code=%E0%80%AF&state=ok",      // overlong 3-byte sequence
+            "testapp://oauth/callback?code=%ED%A0%80&state=ok",      // UTF-16 surrogate in UTF-8
+            "testapp://oauth/callback?code=%80&state=ok",            // unexpected continuation byte
+            "testapp://oauth/callback?%FF=val&code=a&state=ok",      // invalid UTF-8 in key
+        )
+
+        for (uri in malformedUris) {
+            val result = OAuthCallbackValidator.validateCallbackUri(uri, testConfig)
+            assertTrue("Expected rejection for malformed UTF-8 URI", result is OAuthCallbackValidator.ValidationResult.Rejected)
+            assertEquals(
+                OAuthErrorCode.INVALID_CALLBACK,
+                (result as OAuthCallbackValidator.ValidationResult.Rejected).errorCode,
+            )
+        }
+
+        // Also ensure malformed callback fails closed inside OAuthSessionManager.
+        val store = InMemoryPendingStore()
+        val exchanger = FakeExchanger { OAuthExchangeResult.Success(sampleProfile) }
+        val manager = OAuthSessionManager(config = testConfig, store = store, rpcExchanger = exchanger)
+        manager.startSession()
+        val status = manager.handleCallbackUri("testapp://oauth/callback?code=%C3&state=ok")
+        assertEquals(OAuthPhase.FAILED, status.phase)
+        assertEquals(OAuthErrorCode.INVALID_CALLBACK.wireCode, status.errorCode)
+        assertEquals(0, exchanger.calls.get())
+        assertNull(store.record)
+    }
+
+    @Test
+    fun validator_acceptsValidUtf8AndPercentEncodedUnicode() {
+        val literalUtf8 = OAuthCallbackValidator.validateCallbackUri(
+            "testapp://oauth/callback?code=caf\u00E9&state=st\u00FCte",
+            testConfig,
+        )
+        assertTrue(literalUtf8 is OAuthCallbackValidator.ValidationResult.ValidCode)
+        assertEquals("caf\u00E9", (literalUtf8 as OAuthCallbackValidator.ValidationResult.ValidCode).code)
+        assertEquals("st\u00FCte", literalUtf8.state)
+
+        val encoded2Byte = OAuthCallbackValidator.validateCallbackUri(
+            "testapp://oauth/callback?code=caf%C3%A9&state=ok",
+            testConfig,
+        )
+        assertTrue(encoded2Byte is OAuthCallbackValidator.ValidationResult.ValidCode)
+        assertEquals("caf\u00E9", (encoded2Byte as OAuthCallbackValidator.ValidationResult.ValidCode).code)
+
+        val encoded4Byte = OAuthCallbackValidator.validateCallbackUri(
+            "testapp://oauth/callback?code=hi%F0%9F%9A%80&state=ok",
+            testConfig,
+        )
+        assertTrue(encoded4Byte is OAuthCallbackValidator.ValidationResult.ValidCode)
+        assertEquals("hi\uD83D\uDE80", (encoded4Byte as OAuthCallbackValidator.ValidationResult.ValidCode).code)
+
+        val literalEmojiWithPercent = OAuthCallbackValidator.validateCallbackUri(
+            "testapp://oauth/callback?code=\uD83D\uDE80%C3%A9&state=ok",
+            testConfig,
+        )
+        assertTrue(literalEmojiWithPercent is OAuthCallbackValidator.ValidationResult.ValidCode)
+        assertEquals(
+            "\uD83D\uDE80\u00E9",
+            (literalEmojiWithPercent as OAuthCallbackValidator.ValidationResult.ValidCode).code,
+        )
+    }
+
+    @Test
+    fun sessionManager_forceReplaceDuringExchangeIsRejectedWithoutCorruptingState() {
+        val store = InMemoryPendingStore()
+        val enteredRpc = CountDownLatch(1)
+        val releaseRpc = CountDownLatch(1)
+        val exchanger = FakeExchanger {
+            enteredRpc.countDown()
+            releaseRpc.await(5, TimeUnit.SECONDS)
+            OAuthExchangeResult.Success(sampleProfile)
+        }
+        val manager = OAuthSessionManager(
+            config = testConfig,
+            store = store,
+            rpcExchanger = exchanger,
+        )
+
+        val started = manager.startSession()
+        val state = extractQueryParam(started.authorizationUrl, "state")!!
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val callbackFuture = pool.submit<OAuthStatusSnapshot> {
+                manager.handleCallbackUri("testapp://oauth/callback?code=inflight-code&state=$state")
+            }
+            assertTrue(enteredRpc.await(5, TimeUnit.SECONDS))
+
+            val markerBefore = store.record
+            val statusBefore = manager.getStatus()
+            assertEquals(OAuthPhase.EXCHANGING, statusBefore.phase)
+            assertEquals(started.sessionId, statusBefore.sessionId)
+            assertNotNull(markerBefore)
+            assertEquals(OAuthPhase.EXCHANGING, markerBefore?.phase)
+
+            // Attempt forceReplace = true while exchange is in flight.
+            try {
+                manager.startSession(forceReplace = true)
+                fail("Expected OAuthSessionException when calling startSession(forceReplace = true) during EXCHANGING.")
+            } catch (ex: OAuthSessionException) {
+                assertEquals(OAuthErrorCode.ALREADY_IN_PROGRESS, ex.errorCode)
+            }
+
+            // Durable marker and active status must remain completely unchanged.
+            assertEquals(markerBefore, store.record)
+            assertEquals(statusBefore, manager.getStatus())
+            assertEquals(1, exchanger.calls.get())
+
+            // Original RPC exchange finishes cleanly with no duplicate exchange.
+            releaseRpc.countDown()
+            val completed = callbackFuture.get(5, TimeUnit.SECONDS)
+            assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
+            assertEquals(started.sessionId, completed.sessionId)
+            assertEquals(sampleProfile, completed.profile)
+            assertEquals(1, exchanger.calls.get())
+            assertNull(store.record)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
     fun sessionManager_startRejectsDuplicateSessionUnlessForceReplace() {
         val manager = OAuthSessionManager(config = testConfig, store = InMemoryPendingStore())
         val first = manager.startSession()
@@ -619,6 +749,7 @@ class OAuthFoundationTest {
         }
         val second = manager.startSession(forceReplace = true)
         assertNotEquals(first.sessionId, second.sessionId)
+        assertEquals(OAuthPhase.PENDING, manager.getStatus().phase)
     }
 
     @Test
