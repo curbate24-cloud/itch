@@ -13,6 +13,20 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
+import io.itch.unofficial.app.oauth.AndroidOAuthConfig
+import io.itch.unofficial.app.oauth.ButlerOAuthRpcExchanger
+import io.itch.unofficial.app.oauth.OAuthCallbackRouter
+import io.itch.unofficial.app.oauth.OAuthConfigurationException
+import io.itch.unofficial.app.oauth.OAuthEncryptedStore
+import io.itch.unofficial.app.oauth.OAuthErrorCode
+import io.itch.unofficial.app.oauth.OAuthPhase
+import io.itch.unofficial.app.oauth.OAuthRuntimeErrorCodes
+import io.itch.unofficial.app.oauth.OAuthSessionException
+import io.itch.unofficial.app.oauth.OAuthSessionManager
+import io.itch.unofficial.app.oauth.OAuthStatusSnapshot
+import io.itch.unofficial.app.oauth.OAuthStorageException
+import io.itch.unofficial.app.oauth.RuntimeOAuthConfig
+import io.itch.unofficial.app.oauth.SafeProfile
 import java.io.File
 import java.nio.file.Files
 import java.util.ArrayDeque
@@ -106,6 +120,10 @@ class ItchNativeBridgePlugin : Plugin() {
     private lateinit var butlerManager: ButlerProcessManager
     private lateinit var safManager: SafDirectoryManager
     private lateinit var safFileOps: SafFileOperations
+    private lateinit var runtimeOAuthConfig: RuntimeOAuthConfig
+    private lateinit var oauthCallbackRouter: OAuthCallbackRouter
+    private lateinit var oauthExchanger: ButlerOAuthRpcExchanger
+    private lateinit var oauthSessionManager: OAuthSessionManager
     private val safOperationRegistry = SafOperationRegistry()
     private val directoryPickerActive = AtomicBoolean(false)
 
@@ -114,6 +132,14 @@ class ItchNativeBridgePlugin : Plugin() {
         butlerManager = ButlerProcessManager.getInstance(context)
         safManager = SafDirectoryManager(context.applicationContext)
         safFileOps = SafFileOperations(context.applicationContext, safManager)
+        runtimeOAuthConfig = AndroidOAuthConfig.defaultConfig()
+        oauthCallbackRouter = OAuthCallbackRouter(runtimeOAuthConfig.oauthConfig)
+        oauthExchanger = ButlerOAuthRpcExchanger.forButlerProcessManager(butlerManager)
+        oauthSessionManager = OAuthSessionManager(
+            config = runtimeOAuthConfig.oauthConfig,
+            store = OAuthEncryptedStore.forNoBackupDir(context.applicationContext),
+            rpcExchanger = oauthExchanger,
+        )
         butlerListenerToken = butlerManager.addListener(object : ButlerProcessManager.EventListener {
             override fun onStateChanged(status: ButlerProcessManager.StatusSnapshot) {
                 if (destroyed) return
@@ -138,6 +164,125 @@ class ItchNativeBridgePlugin : Plugin() {
                 notifyListeners("butlerNotification", payload)
             }
         })
+
+        // Reconcile any persisted pending/interrupted OAuth session off the main thread.
+        try {
+            executor.execute {
+                if (destroyed) return@execute
+                try {
+                    val snapshot = oauthSessionManager.recoverAfterProcessRestart()
+                    if (snapshot.phase != OAuthPhase.IDLE) {
+                        emitOAuthState(snapshot)
+                    }
+                } catch (_: Exception) {
+                    // Fail closed without crashing startup; getOAuthStatus reports state safely.
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Ignore during teardown.
+        }
+    }
+
+    /**
+     * Single authoritative native entry point for OAuth redirect callbacks.
+     *
+     * Capacitor invokes this for both cold-start (via `BridgeActivity.load()`) and warm-start
+     * (`singleTask`) `ACTION_VIEW` intents. Raw callback URIs, authorization codes, and `state`
+     * values are consumed strictly inside Kotlin and are never forwarded to JavaScript.
+     */
+    override fun handleOnNewIntent(intent: Intent) {
+        super.handleOnNewIntent(intent)
+        if (!::oauthCallbackRouter.isInitialized || !::oauthSessionManager.isInitialized) {
+            return
+        }
+        val decision = oauthCallbackRouter.evaluateIntent(intent.action, intent.dataString)
+        when (decision) {
+            OAuthCallbackRouter.RouteDecision.Ignore -> return
+
+            OAuthCallbackRouter.RouteDecision.Duplicate -> {
+                clearOAuthIntentData(intent)
+                return
+            }
+
+            is OAuthCallbackRouter.RouteDecision.Dispatch -> {
+                clearOAuthIntentData(intent)
+                if (destroyed) return
+                try {
+                    executor.execute {
+                        if (destroyed) return@execute
+                        try {
+                            val snapshot = oauthSessionManager.handleCallbackUri(decision.rawUri)
+                            emitOAuthState(snapshot)
+                        } catch (_: Exception) {
+                            emitOAuthState(
+                                OAuthStatusSnapshot(
+                                    phase = OAuthPhase.FAILED,
+                                    errorCode = OAuthErrorCode.INVALID_CALLBACK.wireCode,
+                                    errorMessage = "Could not process sign-in callback.",
+                                    retryAllowed = true,
+                                )
+                            )
+                        }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    // Ignore during teardown.
+                }
+            }
+        }
+    }
+
+    private fun clearOAuthIntentData(intent: Intent) {
+        try {
+            intent.data = null
+            intent.action = Intent.ACTION_MAIN
+        } catch (_: Exception) {
+            // Best-effort clearing.
+        }
+        val currentActivity = activity ?: return
+        try {
+            currentActivity.intent = Intent(Intent.ACTION_MAIN)
+        } catch (_: Exception) {
+            // Best-effort clearing to prevent rotation/activity recreation replay.
+        }
+    }
+
+    private fun serializeSafeProfile(profile: SafeProfile?): Any {
+        if (profile == null) {
+            return org.json.JSONObject.NULL
+        }
+        val user = JSObject().apply {
+            put("id", profile.user.id)
+            put("username", profile.user.username)
+            put("displayName", profile.user.displayName)
+            put("developer", profile.user.developer)
+            put("pressUser", profile.user.pressUser)
+            put("url", profile.user.url)
+            put("coverUrl", profile.user.coverUrl)
+            put("stillCoverUrl", profile.user.stillCoverUrl)
+        }
+        return JSObject().apply {
+            put("id", profile.id)
+            put("lastConnected", profile.lastConnected)
+            put("user", user)
+        }
+    }
+
+    private fun serializeOAuthStatus(snapshot: OAuthStatusSnapshot): JSObject {
+        return JSObject().apply {
+            put("phase", snapshot.phase.name)
+            put("sessionId", snapshot.sessionId ?: org.json.JSONObject.NULL)
+            put("expiresAtMs", snapshot.expiresAtMs ?: org.json.JSONObject.NULL)
+            put("profile", serializeSafeProfile(snapshot.profile))
+            put("errorCode", snapshot.errorCode ?: org.json.JSONObject.NULL)
+            put("errorMessage", snapshot.errorMessage ?: org.json.JSONObject.NULL)
+            put("retryAllowed", snapshot.retryAllowed)
+            put("liveEnabled", ::runtimeOAuthConfig.isInitialized && runtimeOAuthConfig.liveEnabled)
+        }
+    }
+
+    private fun emitOAuthState(snapshot: OAuthStatusSnapshot) {
+        if (destroyed) return
+        notifyListeners("oauthStateChanged", serializeOAuthStatus(snapshot))
     }
 
     override fun handleOnDestroy() {
@@ -275,6 +420,7 @@ class ItchNativeBridgePlugin : Plugin() {
             put("butlerLifecycle", "implemented")
             put("safDirectory", "implemented")
             put("safFileOperations", "implemented")
+            put("oauthLogin", "implemented")
             put("getPathForFile", "unsupported")
             put("getGPUFeatureStatus", "unsupported")
             put("legacyMarketPath", "unsupported")
@@ -973,6 +1119,139 @@ class ItchNativeBridgePlugin : Plugin() {
             } catch (ex: ButlerProcessManager.ButlerException) {
                 rejectButlerException(call, capability, ex)
             }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 3G.2: NATIVE OAUTH PKCE BRIDGE (zero secrets exposed to JS)
+    //
+    // Intentionally omits any JS `submitOAuthCallback({ uri })` method so raw
+    // callback URIs carrying authorization codes and `state` never enter JS.
+    // Callbacks enter exclusively via `handleOnNewIntent(intent)`.
+    // -------------------------------------------------------------------------
+
+    @PluginMethod
+    fun startOAuthLogin(call: PluginCall) {
+        if (!runtimeOAuthConfig.liveEnabled) {
+            rejectTyped(
+                call,
+                OAuthRuntimeErrorCodes.LIVE_DISABLED,
+                "oauth.startLogin",
+                "Live itch.io sign-in is disabled pending client ID and redirect URI confirmation."
+            )
+            return
+        }
+
+        val forceReplace = call.getBoolean("forceReplace") ?: false
+        runInBackground(call, "oauth.startLogin") {
+            val startResult = try {
+                oauthSessionManager.startSession(forceReplace = forceReplace)
+            } catch (ex: OAuthSessionException) {
+                rejectTyped(
+                    call,
+                    ex.errorCode.wireCode,
+                    "oauth.startLogin",
+                    ex.message ?: "Cannot start a new sign-in session."
+                )
+                return@runInBackground
+            } catch (ex: OAuthConfigurationException) {
+                rejectTyped(
+                    call,
+                    OAuthErrorCode.INVALID_CONFIG.wireCode,
+                    "oauth.startLogin",
+                    ex.message ?: "OAuth configuration is invalid."
+                )
+                return@runInBackground
+            } catch (_: OAuthStorageException) {
+                rejectTyped(
+                    call,
+                    OAuthErrorCode.STORAGE_ERROR.wireCode,
+                    "oauth.startLogin",
+                    "Unable to securely persist sign-in session."
+                )
+                return@runInBackground
+            }
+
+            val currentActivity = activity
+            if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+                val failed = oauthSessionManager.markBrowserLaunchFailed(startResult.sessionId)
+                emitOAuthState(failed)
+                rejectTyped(
+                    call,
+                    OAuthErrorCode.BROWSER_LAUNCH_FAILED.wireCode,
+                    "oauth.startLogin",
+                    "No active Android activity available to open browser for sign-in."
+                )
+                return@runInBackground
+            }
+
+            val authUri = Uri.parse(startResult.authorizationUrl)
+            currentActivity.runOnUiThread {
+                if (destroyed || currentActivity.isFinishing || currentActivity.isDestroyed) {
+                    val failed = oauthSessionManager.markBrowserLaunchFailed(startResult.sessionId)
+                    emitOAuthState(failed)
+                    rejectTyped(
+                        call,
+                        OAuthErrorCode.BROWSER_LAUNCH_FAILED.wireCode,
+                        "oauth.startLogin",
+                        "Activity is no longer available to open browser for sign-in."
+                    )
+                    return@runOnUiThread
+                }
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, authUri).apply {
+                        addCategory(Intent.CATEGORY_BROWSABLE)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    currentActivity.startActivity(intent)
+                    emitOAuthState(oauthSessionManager.getStatus())
+                    // Return strictly secret-free session metadata (never authorizationUrl/state/verifier).
+                    call.resolve(
+                        JSObject()
+                            .put("phase", OAuthPhase.PENDING.name)
+                            .put("sessionId", startResult.sessionId)
+                            .put("expiresAtMs", startResult.expiresAtMs)
+                            .put("liveEnabled", true)
+                    )
+                } catch (_: ActivityNotFoundException) {
+                    val failed = oauthSessionManager.markBrowserLaunchFailed(startResult.sessionId)
+                    emitOAuthState(failed)
+                    rejectTyped(
+                        call,
+                        OAuthErrorCode.BROWSER_LAUNCH_FAILED.wireCode,
+                        "oauth.startLogin",
+                        "No browser application is installed to complete sign-in."
+                    )
+                } catch (_: SecurityException) {
+                    val failed = oauthSessionManager.markBrowserLaunchFailed(startResult.sessionId)
+                    emitOAuthState(failed)
+                    rejectTyped(
+                        call,
+                        OAuthErrorCode.BROWSER_LAUNCH_FAILED.wireCode,
+                        "oauth.startLogin",
+                        "Android denied launching the browser for sign-in."
+                    )
+                }
+            }
+        }
+    }
+
+    @PluginMethod
+    fun cancelOAuthLogin(call: PluginCall) {
+        val sessionId = call.getString("sessionId")?.trim()?.takeIf { it.isNotEmpty() }
+        runInBackground(call, "oauth.cancelLogin") {
+            oauthExchanger.cancelActiveExchange()
+            val snapshot = oauthSessionManager.cancelSession(sessionId)
+            emitOAuthState(snapshot)
+            call.resolve(serializeOAuthStatus(snapshot))
+        }
+    }
+
+    @PluginMethod
+    fun getOAuthStatus(call: PluginCall) {
+        runInBackground(call, "oauth.getStatus") {
+            val snapshot = oauthSessionManager.getStatus()
+            call.resolve(serializeOAuthStatus(snapshot))
         }
     }
 

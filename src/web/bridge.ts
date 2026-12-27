@@ -11,6 +11,13 @@ import {
 import {
   androidBridge,
   isAndroidNative,
+  type OAuthCancelOptions,
+  type OAuthPhase,
+  type OAuthProfile,
+  type OAuthStartOptions,
+  type OAuthStartResponse,
+  type OAuthStatus,
+  type OAuthUser,
   type SafCancelOperationOptions,
   type SafCancelOperationResult,
   type SafCopyFileOptions,
@@ -38,6 +45,13 @@ import * as nodeUrl from "./node-shims/url";
 import * as qs from "./node-shims/querystring";
 
 export type {
+  OAuthCancelOptions,
+  OAuthPhase,
+  OAuthProfile,
+  OAuthStartOptions,
+  OAuthStartResponse,
+  OAuthStatus,
+  OAuthUser,
   SafCancelOperationOptions,
   SafCancelOperationResult,
   SafCopyFileOptions,
@@ -402,6 +416,52 @@ export const saf = {
     throw new UnsupportedInBrowserError(
       "saf.cancelOperation",
       "requires native Android Storage Access Framework file operations"
+    );
+  },
+};
+
+export const oauth = {
+  startLogin: async (
+    options?: OAuthStartOptions
+  ): Promise<OAuthStartResponse> => {
+    if (isAndroidNative()) {
+      return androidBridge.startOAuthLogin(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "oauth.startLogin",
+      "requires native Android OAuth PKCE session bridge"
+    );
+  },
+
+  cancelLogin: async (options?: OAuthCancelOptions): Promise<OAuthStatus> => {
+    if (isAndroidNative()) {
+      return androidBridge.cancelOAuthLogin(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "oauth.cancelLogin",
+      "requires native Android OAuth PKCE session bridge"
+    );
+  },
+
+  getStatus: async (): Promise<OAuthStatus> => {
+    if (isAndroidNative()) {
+      return androidBridge.getOAuthStatus();
+    }
+    throw new UnsupportedInBrowserError(
+      "oauth.getStatus",
+      "requires native Android OAuth PKCE session bridge"
+    );
+  },
+
+  addStateListener: (listener: (status: OAuthStatus) => void) => {
+    if (isAndroidNative()) {
+      return androidBridge.addOAuthStateListener(listener);
+    }
+    return Promise.reject(
+      new UnsupportedInBrowserError(
+        "oauth.stateListener",
+        "requires native Android OAuth PKCE session bridge"
+      )
     );
   },
 };

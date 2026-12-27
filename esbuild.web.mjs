@@ -23,6 +23,10 @@ const moduleOverrides = new Map([
     "renderer/scenes/HubScene/Sidebar/Search",
     path.resolve(webDir, "SidebarSearch.tsx"),
   ],
+  [
+    "renderer/scenes/GateScene/LoginScreen",
+    path.resolve(webDir, "LoginScreen.tsx"),
+  ],
   ["renderer/pages/BrowserPage", path.resolve(webDir, "BrowserPage.tsx")],
   ["common/os/platform", path.resolve(webDir, "platform.ts")],
   ["common/ipc", path.resolve(webDir, "ipc-types.ts")],

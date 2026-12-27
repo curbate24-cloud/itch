@@ -266,6 +266,64 @@ export interface SafCancelOperationResult {
   operationId: string;
 }
 
+export type OAuthPhase =
+  | "IDLE"
+  | "PENDING"
+  | "CALLBACK_RECEIVED"
+  | "VALIDATING"
+  | "EXCHANGING"
+  | "SUCCEEDED"
+  | "CANCELLED"
+  | "FAILED"
+  | "EXPIRED";
+
+export interface OAuthUser {
+  id: number;
+  username: string;
+  displayName: string;
+  developer: boolean;
+  pressUser: boolean;
+  url: string;
+  coverUrl: string;
+  stillCoverUrl: string;
+}
+
+export interface OAuthProfile {
+  id: number;
+  lastConnected: string;
+  user: OAuthUser;
+}
+
+/**
+ * Secret-free OAuth session status returned from Kotlin.
+ * Never includes `code`, `codeVerifier`, `state`, `authorizationUrl`, or `cookie`.
+ */
+export interface OAuthStatus {
+  phase: OAuthPhase;
+  sessionId: string | null;
+  expiresAtMs: number | null;
+  profile: OAuthProfile | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  retryAllowed: boolean;
+  liveEnabled: boolean;
+}
+
+export interface OAuthStartOptions {
+  forceReplace?: boolean;
+}
+
+export interface OAuthStartResponse {
+  phase: OAuthPhase;
+  sessionId: string;
+  expiresAtMs: number;
+  liveEnabled: boolean;
+}
+
+export interface OAuthCancelOptions {
+  sessionId?: string;
+}
+
 export interface NativeCapabilitiesMap {
   getPlatformInfo: NativeCapabilityStatus;
   sysinfoReport: NativeCapabilityStatus;
@@ -278,6 +336,7 @@ export interface NativeCapabilitiesMap {
   butlerLifecycle: NativeCapabilityStatus;
   safDirectory: NativeCapabilityStatus;
   safFileOperations: NativeCapabilityStatus;
+  oauthLogin: NativeCapabilityStatus;
   getPathForFile: NativeCapabilityStatus;
   getGPUFeatureStatus: NativeCapabilityStatus;
   legacyMarketPath: NativeCapabilityStatus;
@@ -325,6 +384,9 @@ interface ItchNativeBridgePlugin {
     requestId?: string;
     timeoutMs?: number;
   }): Promise<ButlerRpcResponse<T>>;
+  startOAuthLogin(options?: OAuthStartOptions): Promise<OAuthStartResponse>;
+  cancelOAuthLogin(options?: OAuthCancelOptions): Promise<OAuthStatus>;
+  getOAuthStatus(): Promise<OAuthStatus>;
   addListener(
     eventName: "butlerNotification",
     listenerFunc: (event: ButlerNotificationEvent) => void
@@ -332,6 +394,10 @@ interface ItchNativeBridgePlugin {
   addListener(
     eventName: "butlerStateChanged",
     listenerFunc: (status: ButlerStatus) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "oauthStateChanged",
+    listenerFunc: (status: OAuthStatus) => void
   ): Promise<PluginListenerHandle>;
   getPathForFile(): Promise<never>;
   getGPUFeatureStatus(): Promise<never>;
@@ -534,6 +600,205 @@ export function createSafValidateDirectory(
 
 const safValidateDirectoryNative = createSafValidateDirectory(nativePlugin);
 
+const VALID_OAUTH_PHASES = new Set<OAuthPhase>([
+  "IDLE",
+  "PENDING",
+  "CALLBACK_RECEIVED",
+  "VALIDATING",
+  "EXCHANGING",
+  "SUCCEEDED",
+  "CANCELLED",
+  "FAILED",
+  "EXPIRED",
+]);
+
+function sanitizeSafeUser(raw: unknown): OAuthUser | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "number" && Number.isFinite(obj.id) ? obj.id : 0;
+  const username =
+    typeof obj.username === "string" ? obj.username.trim() : "";
+  if (id <= 0 || !username) {
+    return null;
+  }
+  const safeUrl = (v: unknown) =>
+    typeof v === "string" &&
+    (v.startsWith("https://") || v.startsWith("http://"))
+      ? v
+      : "";
+  return {
+    id,
+    username,
+    displayName: typeof obj.displayName === "string" ? obj.displayName : "",
+    developer: Boolean(obj.developer),
+    pressUser: Boolean(obj.pressUser),
+    url: safeUrl(obj.url),
+    coverUrl: safeUrl(obj.coverUrl),
+    stillCoverUrl: safeUrl(obj.stillCoverUrl),
+  };
+}
+
+function sanitizeSafeProfile(raw: unknown): OAuthProfile | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const id = typeof obj.id === "number" && Number.isFinite(obj.id) ? obj.id : 0;
+  const user = sanitizeSafeUser(obj.user);
+  if (id <= 0 || !user) {
+    return null;
+  }
+  return {
+    id,
+    lastConnected:
+      typeof obj.lastConnected === "string" ? obj.lastConnected : "",
+    user,
+  };
+}
+
+/**
+ * Strictly allowlists fields from native OAuth status payloads so no unexpected
+ * secret field (`code`, `codeVerifier`, `state`, `authorizationUrl`, `cookie`)
+ * can ever propagate into Redux state or UI components.
+ */
+export function sanitizeOAuthStatus(raw: unknown): OAuthStatus {
+  const obj =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const rawPhase = typeof obj.phase === "string" ? obj.phase : "IDLE";
+  const phase: OAuthPhase = VALID_OAUTH_PHASES.has(rawPhase as OAuthPhase)
+    ? (rawPhase as OAuthPhase)
+    : "FAILED";
+  return {
+    phase,
+    sessionId: typeof obj.sessionId === "string" ? obj.sessionId : null,
+    expiresAtMs:
+      typeof obj.expiresAtMs === "number" && Number.isFinite(obj.expiresAtMs)
+        ? obj.expiresAtMs
+        : null,
+    profile: sanitizeSafeProfile(obj.profile),
+    errorCode: typeof obj.errorCode === "string" ? obj.errorCode : null,
+    errorMessage:
+      typeof obj.errorMessage === "string" ? obj.errorMessage : null,
+    retryAllowed:
+      typeof obj.retryAllowed === "boolean" ? obj.retryAllowed : true,
+    liveEnabled: Boolean(obj.liveEnabled),
+  };
+}
+
+export function sanitizeOAuthStartResponse(raw: unknown): OAuthStartResponse {
+  const obj =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const rawPhase = typeof obj.phase === "string" ? obj.phase : "PENDING";
+  const phase: OAuthPhase = VALID_OAUTH_PHASES.has(rawPhase as OAuthPhase)
+    ? (rawPhase as OAuthPhase)
+    : "PENDING";
+  const sessionId = typeof obj.sessionId === "string" ? obj.sessionId : "";
+  const expiresAtMs =
+    typeof obj.expiresAtMs === "number" && Number.isFinite(obj.expiresAtMs)
+      ? obj.expiresAtMs
+      : 0;
+  if (!sessionId || expiresAtMs <= 0) {
+    throw new NativeBridgeError(
+      "OAUTH_INVALID_RESPONSE",
+      "oauth.startLogin",
+      "Native OAuth start response was missing session metadata."
+    );
+  }
+  return {
+    phase,
+    sessionId,
+    expiresAtMs,
+    liveEnabled: Boolean(obj.liveEnabled),
+  };
+}
+
+type OAuthBridgePlugin = Pick<
+  ItchNativeBridgePlugin,
+  "startOAuthLogin" | "cancelOAuthLogin" | "getOAuthStatus" | "addListener"
+>;
+
+/**
+ * Pure wrapper factory for Phase 3G.2 native OAuth bridge methods.
+ * Intentionally excludes any JS callback-submission method so raw redirect URIs
+ * stay exclusively inside Android native `handleOnNewIntent`.
+ */
+export function createOAuthBridge(plugin: Partial<OAuthBridgePlugin>) {
+  return {
+    startLogin: async (
+      options?: OAuthStartOptions
+    ): Promise<OAuthStartResponse> => {
+      if (typeof plugin.startOAuthLogin !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "oauth.startLogin",
+          'Native plugin method for "oauth.startLogin" is not available.'
+        );
+      }
+      const payload: OAuthStartOptions = {};
+      if (options?.forceReplace !== undefined) {
+        payload.forceReplace = Boolean(options.forceReplace);
+      }
+      const raw = await callNative("oauth.startLogin", () =>
+        plugin.startOAuthLogin!(payload)
+      );
+      return sanitizeOAuthStartResponse(raw);
+    },
+
+    cancelLogin: async (options?: OAuthCancelOptions): Promise<OAuthStatus> => {
+      if (typeof plugin.cancelOAuthLogin !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "oauth.cancelLogin",
+          'Native plugin method for "oauth.cancelLogin" is not available.'
+        );
+      }
+      const payload: OAuthCancelOptions = {};
+      if (typeof options?.sessionId === "string" && options.sessionId.trim()) {
+        payload.sessionId = options.sessionId.trim();
+      }
+      const raw = await callNative("oauth.cancelLogin", () =>
+        plugin.cancelOAuthLogin!(payload)
+      );
+      return sanitizeOAuthStatus(raw);
+    },
+
+    getStatus: async (): Promise<OAuthStatus> => {
+      if (typeof plugin.getOAuthStatus !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "oauth.getStatus",
+          'Native plugin method for "oauth.getStatus" is not available.'
+        );
+      }
+      const raw = await callNative("oauth.getStatus", () =>
+        plugin.getOAuthStatus!()
+      );
+      return sanitizeOAuthStatus(raw);
+    },
+
+    addStateListener: (
+      listener: (status: OAuthStatus) => void
+    ): Promise<PluginListenerHandle> => {
+      if (typeof plugin.addListener !== "function") {
+        return Promise.reject(
+          new NativeBridgeError(
+            "NOT_IMPLEMENTED",
+            "oauth.stateListener",
+            'Native plugin listener for "oauthStateChanged" is not available.'
+          )
+        );
+      }
+      return plugin.addListener("oauthStateChanged", (raw) => {
+        listener(sanitizeOAuthStatus(raw));
+      });
+    },
+  };
+}
+
+const oauthNative = createOAuthBridge(nativePlugin);
+
 export const androidBridge = {
   getCapabilities: () =>
     callNative("bridge.getCapabilities", () => nativePlugin.getCapabilities()),
@@ -654,6 +919,11 @@ export const androidBridge = {
     listener: (status: ButlerStatus) => void
   ): Promise<PluginListenerHandle> =>
     nativePlugin.addListener("butlerStateChanged", listener),
+
+  startOAuthLogin: oauthNative.startLogin,
+  cancelOAuthLogin: oauthNative.cancelLogin,
+  getOAuthStatus: oauthNative.getStatus,
+  addOAuthStateListener: oauthNative.addStateListener,
 
   getGPUFeatureStatus: (): Promise<never> =>
     callNative("electron.getGPUFeatureStatus", () =>
