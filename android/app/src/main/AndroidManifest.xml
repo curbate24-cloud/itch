@@ -24,15 +24,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- App-specific OAuth redirect scheme (Phase 3G.2). Does NOT use shared itch://. -->
-            <!-- Server-side itch.io acceptance is NOT yet confirmed; live OAuth remains gated off. -->
+            <!-- Existing desktop OAuth redirect URI (Phase 3G.5): itch://oauth-callback -->
+            <!-- Exact path matching is enforced inside OAuthCallbackRouter and OAuthCallbackValidator. -->
+            <!-- Real-device login completion is pending; live OAuth remains gated off by default. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
-                    android:scheme="io.itch.unofficial.oauth"
-                    android:host="callback" />
+                    android:scheme="itch"
+                    android:host="oauth-callback" />
             </intent-filter>
 
         </activity>

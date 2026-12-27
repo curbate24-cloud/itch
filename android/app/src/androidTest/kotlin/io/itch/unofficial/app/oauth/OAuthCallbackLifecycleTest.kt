@@ -116,10 +116,12 @@ class OAuthCallbackLifecycleTest {
     @Test
     fun redirectUriMatchesConfiguredSchemeHostAndPath() {
         val uri = Uri.parse(AndroidOAuthConfig.REDIRECT_URI)
-        assertEquals("io.itch.unofficial.oauth", uri.scheme)
-        assertEquals("callback", uri.host)
-        assertTrue(OAuthCallbackRouter.matchesRedirectTarget("${AndroidOAuthConfig.REDIRECT_URI}?code=a&state=b", config))
-        assertFalse(OAuthCallbackRouter.matchesRedirectTarget("itch://oauth-callback?code=a&state=b", config))
+        assertEquals("itch", uri.scheme)
+        assertEquals("oauth-callback", uri.host)
+        assertTrue(OAuthCallbackRouter.matchesRedirectTarget("itch://oauth-callback?code=a&state=b", config))
+        assertFalse(OAuthCallbackRouter.matchesRedirectTarget("io.itch.unofficial.oauth://callback?code=a&state=b", config))
+        assertFalse(OAuthCallbackRouter.matchesRedirectTarget("itch://other?code=a&state=b", config))
+        assertFalse(OAuthCallbackRouter.matchesRedirectTarget("itch://oauth-callback/extra?code=a&state=b", config))
     }
 
     @Test

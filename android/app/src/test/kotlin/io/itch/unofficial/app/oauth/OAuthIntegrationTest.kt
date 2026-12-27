@@ -98,15 +98,54 @@ class OAuthIntegrationTest {
     )
 
     @Test
-    fun defaultConfig_hasLiveDisabledAndAppSpecificRedirectScheme() {
+    fun defaultConfig_hasLiveDisabledAndExactDesktopRedirectUri() {
         val runtime = AndroidOAuthConfig.defaultConfig()
         assertFalse("Live OAuth MUST default to false", runtime.liveEnabled)
-        assertFalse(
-            "Android redirect URI must NOT collide with shared itch:// scheme",
-            runtime.oauthConfig.redirectUri.startsWith("itch://"),
-        )
-        assertEquals("io.itch.unofficial.oauth://callback", runtime.oauthConfig.redirectUri)
+        assertEquals("itch", AndroidOAuthConfig.REDIRECT_SCHEME)
+        assertEquals("oauth-callback", AndroidOAuthConfig.REDIRECT_HOST)
+        assertEquals("itch://oauth-callback", runtime.oauthConfig.redirectUri)
+        assertEquals("85252daf268d27fbefac93e1ac462bfd", runtime.oauthConfig.clientId)
         OAuthCallbackValidator.validateConfig(runtime.oauthConfig)
+    }
+
+    @Test
+    fun authorizationUrlAndExchange_useIdenticalItchOauthCallbackRedirectUri() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val capturedParams = AtomicReference<Map<String, Any?>?>()
+        val transport = FakeTransport(
+            onCall = { _, params, _, _ ->
+                capturedParams.set(params)
+                sampleButlerSuccessResponse()
+            },
+        )
+        val manager = OAuthSessionManager(
+            config = config,
+            store = store,
+            rpcExchanger = ButlerOAuthRpcExchanger(transport),
+        )
+
+        val start = manager.startSession()
+        assertTrue(
+            "Authorization URL must contain RFC 3986 encoded itch://oauth-callback",
+            start.authorizationUrl.contains("redirect_uri=itch%3A%2F%2Foauth-callback"),
+        )
+        assertTrue(
+            "Authorization URL must enforce PKCE S256",
+            start.authorizationUrl.contains("code_challenge_method=S256"),
+        )
+        assertTrue(
+            "Authorization URL must contain client_id",
+            start.authorizationUrl.contains("client_id=${AndroidOAuthConfig.DEV_CLIENT_ID}"),
+        )
+
+        val state = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        val status = manager.handleCallbackUri("itch://oauth-callback?code=parity-code&state=$state")
+        assertEquals(OAuthPhase.SUCCEEDED, status.phase)
+        assertEquals("itch://oauth-callback", capturedParams.get()?.get("redirectUri"))
+        assertEquals(AndroidOAuthConfig.DEV_CLIENT_ID, capturedParams.get()?.get("clientId"))
+        assertEquals("parity-code", capturedParams.get()?.get("code"))
+        assertTrue((capturedParams.get()?.get("codeVerifier") as? String).orEmpty().isNotBlank())
     }
 
     @Test
@@ -289,29 +328,44 @@ class OAuthIntegrationTest {
             OAuthCallbackRouter.RouteDecision.Ignore,
             router.evaluateIntent("android.intent.action.MAIN", null),
         )
+        // Old rejected custom scheme must NOT be accepted or fallen back to.
         assertEquals(
             OAuthCallbackRouter.RouteDecision.Ignore,
             router.evaluateIntent(
                 OAuthCallbackRouter.ACTION_VIEW,
-                "itch://oauth-callback?code=abc&state=xyz",
+                "io.itch.unofficial.oauth://callback?code=abc&state=xyz",
             ),
         )
         assertEquals(
             OAuthCallbackRouter.RouteDecision.Ignore,
             router.evaluateIntent(
                 OAuthCallbackRouter.ACTION_VIEW,
-                "io.itch.unofficial.oauth://other?code=abc&state=xyz",
+                "other://oauth-callback?code=abc&state=xyz",
             ),
         )
         assertEquals(
             OAuthCallbackRouter.RouteDecision.Ignore,
             router.evaluateIntent(
                 OAuthCallbackRouter.ACTION_VIEW,
-                "io.itch.unofficial.oauth://callback/extra?code=abc&state=xyz",
+                "itch://other?code=abc&state=xyz",
+            ),
+        )
+        assertEquals(
+            OAuthCallbackRouter.RouteDecision.Ignore,
+            router.evaluateIntent(
+                OAuthCallbackRouter.ACTION_VIEW,
+                "itch://oauth-callback/extra?code=abc&state=xyz",
+            ),
+        )
+        assertEquals(
+            OAuthCallbackRouter.RouteDecision.Ignore,
+            router.evaluateIntent(
+                OAuthCallbackRouter.ACTION_VIEW,
+                "itch://oauth-callback/?code=abc&state=xyz",
             ),
         )
 
-        val uri1 = "io.itch.unofficial.oauth://callback?code=one&state=s1"
+        val uri1 = "itch://oauth-callback?code=one&state=s1"
         val first = router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, uri1)
         assertTrue(first is OAuthCallbackRouter.RouteDecision.Dispatch)
         assertFalse(first.toString().contains("one"))
@@ -320,8 +374,8 @@ class OAuthIntegrationTest {
             router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, uri1),
         )
 
-        val uri2 = "io.itch.unofficial.oauth://callback?code=two&state=s2"
-        val uri3 = "io.itch.unofficial.oauth://callback?code=three&state=s3"
+        val uri2 = "itch://oauth-callback?code=two&state=s2"
+        val uri3 = "itch://oauth-callback?code=three&state=s3"
         assertTrue(router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, uri2) is OAuthCallbackRouter.RouteDecision.Dispatch)
         assertTrue(router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, uri3) is OAuthCallbackRouter.RouteDecision.Dispatch)
         // Bounded cache size 2 evicted uri1.
@@ -498,10 +552,10 @@ class OAuthIntegrationTest {
         val originalRecord = store.record
         assertNotNull(originalRecord)
 
-        // Unrelated scheme/host/path rejected by router before reaching session manager.
+        // Old rejected custom scheme must be rejected by router before reaching session manager.
         assertEquals(
             OAuthCallbackRouter.RouteDecision.Ignore,
-            router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, "itch://oauth-callback?code=evil&state=$validState"),
+            router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, "io.itch.unofficial.oauth://callback?code=evil&state=$validState"),
         )
         assertEquals(OAuthPhase.PENDING, manager.getStatus().phase)
         assertEquals(originalRecord, store.record)

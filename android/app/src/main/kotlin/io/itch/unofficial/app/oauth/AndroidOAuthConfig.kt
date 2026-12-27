@@ -3,14 +3,15 @@ package io.itch.unofficial.app.oauth
 import io.itch.unofficial.app.BuildConfig
 
 /**
- * Runtime OAuth configuration for the unofficial Android client (Phase 3G.4).
+ * Runtime OAuth configuration for the unofficial Android client (Phase 3G.5).
  *
  * IMPORTANT EXTERNAL DECISIONS:
  * - E1 (clientId): Reuses the existing upstream itch.io desktop client ID strictly as a
  *   development placeholder. Upstream approval for this unofficial Android app is NOT claimed.
- * - E2 (redirectUri): Uses an app-specific custom scheme (`io.itch.unofficial.oauth://callback`)
- *   to avoid colliding with the shared desktop `itch://` scheme. itch.io server-side acceptance
- *   of this redirect URI has NOT been confirmed until a real login succeeds.
+ * - E2 (redirectUri): Uses the exact existing upstream desktop redirect URI
+ *   (`itch://oauth-callback`, matching `src/main/reactors/login.ts`) after real-device testing
+ *   rejected `io.itch.unofficial.oauth://callback` with "invalid redirect URI". End-to-end
+ *   real-device login completion on Android is NOT claimed until verified on a device.
  * - Live OAuth gate: [LIVE_OAUTH_ENABLED] defaults to `false`. Debug builds can opt in
  *   explicitly via `-PenableLiveOAuthDebug=true`. Release builds unconditionally enforce `false`
  *   in both Gradle and [resolveLiveEnabled].
@@ -21,9 +22,9 @@ object AndroidOAuthConfig {
     /** Development placeholder copied from upstream desktop client; NOT approved for Android. */
     const val DEV_CLIENT_ID = "85252daf268d27fbefac93e1ac462bfd"
 
-    /** App-specific Android scheme; NOT confirmed accepted by itch.io. */
-    const val REDIRECT_SCHEME = "io.itch.unofficial.oauth"
-    const val REDIRECT_HOST = "callback"
+    /** Exact upstream desktop redirect URI (`src/main/reactors/login.ts`); no fallback to old scheme. */
+    const val REDIRECT_SCHEME = "itch"
+    const val REDIRECT_HOST = "oauth-callback"
     const val REDIRECT_URI = "$REDIRECT_SCHEME://$REDIRECT_HOST"
 
     const val SCOPE = "itch"
