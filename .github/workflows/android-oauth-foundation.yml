@@ -1,0 +1,109 @@
+name: "android-oauth-foundation"
+
+# Temporary Phase 3G.1A validation workflow for the isolated native OAuth foundation.
+# Safe to remove after Phase 3G.1A sign-off.
+#
+# NOTE: Intentionally does NOT run connectedDebugAndroidTest because no Android emulator
+# is configured on this runner, and emulators do not validate physical-device Keystore behavior.
+
+on:
+  push:
+    paths:
+      - "android/app/src/main/kotlin/io/itch/unofficial/app/oauth/**"
+      - "android/app/src/test/kotlin/io/itch/unofficial/app/oauth/**"
+      - "android/app/src/androidTest/kotlin/io/itch/unofficial/app/oauth/**"
+      - "android/build.gradle"
+      - "android/settings.gradle"
+      - "android/variables.gradle"
+      - "android/gradle.properties"
+      - "android/capacitor.settings.gradle"
+      - "android/app/build.gradle"
+      - "android/app/capacitor.build.gradle"
+      - "android/gradle/**"
+      - "android/gradlew"
+      - ".github/workflows/android-oauth-foundation.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-oauth-foundation:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Required because android/capacitor.settings.gradle references ../node_modules/@capacitor/*.
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun 1.4.5
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install JavaScript dependencies (frozen bun.lock)
+        run: bun install --frozen-lockfile
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Android SDK (API 36)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Gradle wrapper and log directory
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          mkdir -p oauth-foundation-logs
+
+      - name: Compile debug Kotlin sources
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:compileDebugKotlin --no-daemon 2>&1 | tee oauth-foundation-logs/01-compileDebugKotlin.log
+
+      - name: Compile debug unit test Kotlin sources
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:compileDebugUnitTestKotlin --no-daemon 2>&1 | tee oauth-foundation-logs/02-compileDebugUnitTestKotlin.log
+
+      - name: Run OAuthFoundationTest JVM unit tests
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:testDebugUnitTest --tests "io.itch.unofficial.app.oauth.OAuthFoundationTest" --no-daemon 2>&1 | tee oauth-foundation-logs/03-testDebugUnitTest.log
+
+      - name: Compile debug androidTest Kotlin sources
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon 2>&1 | tee oauth-foundation-logs/04-compileDebugAndroidTestKotlin.log
+
+      - name: Upload OAuth foundation test reports and Gradle logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oauth-foundation-validation-reports
+          path: |
+            android/oauth-foundation-logs/**
+            android/app/build/test-results/testDebugUnitTest/**
+            android/app/build/reports/tests/testDebugUnitTest/**
+          if-no-files-found: warn
