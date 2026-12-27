@@ -364,11 +364,29 @@ function registerUnsupportedNativeReactors(watcher: Watcher) {
   });
 }
 
+function registerAuthReactors(watcher: Watcher) {
+  watcher.on(actions.changeUser, async (store) => {
+    store.dispatch(actions.requestLogout({}));
+  });
+
+  watcher.on(actions.requestLogout, async (store) => {
+    if (isAndroidNative()) {
+      try {
+        await androidBridge.resetOAuthSession();
+      } catch {
+        // Still proceed to clear in-memory profile state cleanly.
+      }
+    }
+    store.dispatch(actions.loggedOut({}));
+  });
+}
+
 export function registerWebReactors(watcher: Watcher) {
   const logger = watcher.logger;
   registerLocaleReactors(watcher, logger);
   registerModalReactors(watcher);
   registerNavigationReactors(watcher);
+  registerAuthReactors(watcher);
   registerUnsupportedNativeReactors(watcher);
   watcher.validate();
 }

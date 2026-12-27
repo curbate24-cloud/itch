@@ -386,6 +386,7 @@ interface ItchNativeBridgePlugin {
   }): Promise<ButlerRpcResponse<T>>;
   startOAuthLogin(options?: OAuthStartOptions): Promise<OAuthStartResponse>;
   cancelOAuthLogin(options?: OAuthCancelOptions): Promise<OAuthStatus>;
+  resetOAuthSession(): Promise<OAuthStatus>;
   getOAuthStatus(): Promise<OAuthStatus>;
   addListener(
     eventName: "butlerNotification",
@@ -716,7 +717,11 @@ export function sanitizeOAuthStartResponse(raw: unknown): OAuthStartResponse {
 
 type OAuthBridgePlugin = Pick<
   ItchNativeBridgePlugin,
-  "startOAuthLogin" | "cancelOAuthLogin" | "getOAuthStatus" | "addListener"
+  | "startOAuthLogin"
+  | "cancelOAuthLogin"
+  | "resetOAuthSession"
+  | "getOAuthStatus"
+  | "addListener"
 >;
 
 /**
@@ -760,6 +765,20 @@ export function createOAuthBridge(plugin: Partial<OAuthBridgePlugin>) {
       }
       const raw = await callNative("oauth.cancelLogin", () =>
         plugin.cancelOAuthLogin!(payload)
+      );
+      return sanitizeOAuthStatus(raw);
+    },
+
+    resetSession: async (): Promise<OAuthStatus> => {
+      if (typeof plugin.resetOAuthSession !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "oauth.resetSession",
+          'Native plugin method for "oauth.resetSession" is not available.'
+        );
+      }
+      const raw = await callNative("oauth.resetSession", () =>
+        plugin.resetOAuthSession!()
       );
       return sanitizeOAuthStatus(raw);
     },
@@ -922,6 +941,7 @@ export const androidBridge = {
 
   startOAuthLogin: oauthNative.startLogin,
   cancelOAuthLogin: oauthNative.cancelLogin,
+  resetOAuthSession: oauthNative.resetSession,
   getOAuthStatus: oauthNative.getStatus,
   addOAuthStateListener: oauthNative.addStateListener,
 

@@ -8,6 +8,11 @@ kotlin {
 android {
     namespace = "io.itch.unofficial.app"
     compileSdk = rootProject.ext.compileSdkVersion
+    buildFeatures {
+        buildConfig = true
+    }
+    def enableLiveOAuthDebug = project.hasProperty('enableLiveOAuthDebug') &&
+        project.property('enableLiveOAuthDebug').toString().toBoolean()
     defaultConfig {
         applicationId "io.itch.unofficial.app"
         minSdkVersion rootProject.ext.minSdkVersion
@@ -15,6 +20,7 @@ android {
         versionCode 1
         versionName "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField "boolean", "ENABLE_LIVE_OAUTH", "false"
         ndk {
             abiFilters "arm64-v8a"
         }
@@ -30,7 +36,13 @@ android {
         }
     }
     buildTypes {
+        debug {
+            // Explicit opt-in only via -PenableLiveOAuthDebug=true; disabled by default.
+            buildConfigField "boolean", "ENABLE_LIVE_OAUTH", enableLiveOAuthDebug ? "true" : "false"
+        }
         release {
+            // Live OAuth is unconditionally disabled in release builds.
+            buildConfigField "boolean", "ENABLE_LIVE_OAUTH", "false"
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }

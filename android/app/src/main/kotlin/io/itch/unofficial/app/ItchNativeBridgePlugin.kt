@@ -142,7 +142,7 @@ class ItchNativeBridgePlugin : Plugin() {
         butlerManager = ButlerProcessManager.getInstance(context)
         safManager = SafDirectoryManager(context.applicationContext)
         safFileOps = SafFileOperations(context.applicationContext, safManager)
-        runtimeOAuthConfig = AndroidOAuthConfig.defaultConfig()
+        runtimeOAuthConfig = AndroidOAuthConfig.forBuild()
         oauthCallbackRouter = OAuthCallbackRouter(runtimeOAuthConfig.oauthConfig)
         oauthExchanger = ButlerOAuthRpcExchanger.forButlerProcessManager(butlerManager)
         oauthSessionManager = OAuthSessionManager(
@@ -1222,7 +1222,14 @@ class ItchNativeBridgePlugin : Plugin() {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     }
                     currentActivity.startActivity(intent)
-                    emitOAuthState(oauthSessionManager.getStatus())
+                    emitOAuthState(
+                        OAuthStatusSnapshot(
+                            phase = OAuthPhase.PENDING,
+                            sessionId = startResult.sessionId,
+                            expiresAtMs = startResult.expiresAtMs,
+                            retryAllowed = true,
+                        )
+                    )
                     // Return strictly secret-free session metadata (never authorizationUrl/state/verifier).
                     call.resolve(
                         JSObject()
@@ -1260,6 +1267,16 @@ class ItchNativeBridgePlugin : Plugin() {
         runInBackground(call, "oauth.cancelLogin") {
             oauthExchanger.cancelActiveExchange()
             val snapshot = oauthSessionManager.cancelSession(sessionId)
+            emitOAuthState(snapshot)
+            call.resolve(serializeOAuthStatus(snapshot))
+        }
+    }
+
+    @PluginMethod
+    fun resetOAuthSession(call: PluginCall) {
+        runInBackground(call, "oauth.resetSession") {
+            oauthExchanger.cancelActiveExchange()
+            val snapshot = oauthSessionManager.resetSession()
             emitOAuthState(snapshot)
             call.resolve(serializeOAuthStatus(snapshot))
         }

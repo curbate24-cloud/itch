@@ -443,6 +443,16 @@ export const oauth = {
     );
   },
 
+  resetSession: async (): Promise<OAuthStatus> => {
+    if (isAndroidNative()) {
+      return androidBridge.resetOAuthSession();
+    }
+    throw new UnsupportedInBrowserError(
+      "oauth.resetSession",
+      "requires native Android OAuth PKCE session bridge"
+    );
+  },
+
   getStatus: async (): Promise<OAuthStatus> => {
     if (isAndroidNative()) {
       return androidBridge.getOAuthStatus();

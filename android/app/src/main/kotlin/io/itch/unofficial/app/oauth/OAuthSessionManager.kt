@@ -268,7 +268,7 @@ class OAuthSessionManager(
                             to = OAuthPhase.FAILED,
                             sessionId = record.sessionId,
                             errorCode = OAuthErrorCode.PROVIDER_ERROR,
-                            errorMessage = "Authorization provider returned an error.",
+                            errorMessage = describeProviderError(validation.error),
                             retryAllowed = true,
                         )
                     }
@@ -434,6 +434,60 @@ class OAuthSessionManager(
                 OAuthPhase.FAILED,
                 OAuthPhase.EXPIRED,
                 -> Unit
+            }
+            return currentStatus
+        }
+    }
+
+    /**
+     * Resets session state to [OAuthPhase.IDLE] and removes any persisted pending record.
+     *
+     * Used on logout so re-entering the login screen never immediately re-dispatches a
+     * previously succeeded profile snapshot. Active non-terminal sessions are first
+     * transitioned through [OAuthPhase.CANCELLED].
+     */
+    fun resetSession(): OAuthStatusSnapshot {
+        synchronized(lock) {
+            ensureRecoveredLocked()
+            when (currentStatus.phase) {
+                OAuthPhase.PENDING,
+                OAuthPhase.CALLBACK_RECEIVED,
+                OAuthPhase.VALIDATING,
+                OAuthPhase.EXCHANGING,
+                -> {
+                    val cancelledId = activeRecord?.sessionId
+                    store.clear()
+                    activeRecord = null
+                    transitionLocked(
+                        to = OAuthPhase.CANCELLED,
+                        sessionId = cancelledId,
+                        expiresAtMs = null,
+                        profile = null,
+                        errorCode = OAuthErrorCode.CANCELLED,
+                        errorMessage = "Sign-in was cancelled.",
+                        retryAllowed = true,
+                    )
+                }
+
+                OAuthPhase.IDLE,
+                OAuthPhase.SUCCEEDED,
+                OAuthPhase.CANCELLED,
+                OAuthPhase.FAILED,
+                OAuthPhase.EXPIRED,
+                -> Unit
+            }
+            store.clear()
+            activeRecord = null
+            if (currentStatus.phase != OAuthPhase.IDLE) {
+                transitionLocked(
+                    to = OAuthPhase.IDLE,
+                    sessionId = null,
+                    expiresAtMs = null,
+                    profile = null,
+                    errorCode = null,
+                    errorMessage = null,
+                    retryAllowed = true,
+                )
             }
             return currentStatus
         }
@@ -700,15 +754,42 @@ class OAuthSessionManager(
                 OAuthPhase.CANCELLED,
                 OAuthPhase.FAILED,
             ),
-            OAuthPhase.SUCCEEDED to setOf(OAuthPhase.PENDING),
-            OAuthPhase.CANCELLED to setOf(OAuthPhase.PENDING),
-            OAuthPhase.FAILED to setOf(OAuthPhase.PENDING),
-            OAuthPhase.EXPIRED to setOf(OAuthPhase.PENDING),
+            OAuthPhase.SUCCEEDED to setOf(OAuthPhase.PENDING, OAuthPhase.IDLE),
+            OAuthPhase.CANCELLED to setOf(OAuthPhase.PENDING, OAuthPhase.IDLE),
+            OAuthPhase.FAILED to setOf(OAuthPhase.PENDING, OAuthPhase.IDLE),
+            OAuthPhase.EXPIRED to setOf(OAuthPhase.PENDING, OAuthPhase.IDLE),
         )
 
         @JvmStatic
         fun isLegalTransition(from: OAuthPhase, to: OAuthPhase): Boolean {
             return ALLOWED_TRANSITIONS[from]?.contains(to) == true
+        }
+
+        /**
+         * Maps allowlisted, already-sanitized OAuth error tokens to actionable user-facing
+         * messages without echoing arbitrary provider text or secrets.
+         */
+        @JvmStatic
+        internal fun describeProviderError(sanitizedError: String): String {
+            return when (sanitizedError.lowercase()) {
+                "invalid_client", "unauthorized_client" ->
+                    "itch.io rejected this app's OAuth client ID."
+
+                "redirect_uri_mismatch", "invalid_redirect_uri" ->
+                    "itch.io rejected the Android redirect URI configuration."
+
+                "invalid_scope" ->
+                    "itch.io rejected the requested OAuth scope."
+
+                "invalid_request" ->
+                    "itch.io rejected the OAuth sign-in request."
+
+                "server_error", "temporarily_unavailable" ->
+                    "itch.io sign-in is temporarily unavailable. Please try again."
+
+                else ->
+                    "Authorization provider returned an error."
+            }
         }
 
         internal fun sanitizeErrorMessage(message: String, secrets: List<String>): String {

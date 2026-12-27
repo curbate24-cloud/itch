@@ -761,4 +761,108 @@ class OAuthIntegrationTest {
         assertFalse(replayedStatus.toString().contains(state))
         assertFalse(replayedStatus.toString().contains("NEVER_EXPOSE_THIS_COOKIE"))
     }
+
+    @Test
+    fun forBuildConfig_defaultsDisabledAndOnlyEnablesWhenDebugAndOptIn() {
+        assertFalse(AndroidOAuthConfig.defaultConfig().liveEnabled)
+        assertFalse(AndroidOAuthConfig.resolveLiveEnabled(isDebugBuild = true, optInFlag = false))
+        assertTrue(AndroidOAuthConfig.resolveLiveEnabled(isDebugBuild = true, optInFlag = true))
+        assertFalse(AndroidOAuthConfig.resolveLiveEnabled(isDebugBuild = false, optInFlag = true))
+        assertFalse(AndroidOAuthConfig.resolveLiveEnabled(isDebugBuild = false, optInFlag = false))
+
+        val disabledDebug = AndroidOAuthConfig.forBuild(isDebugBuild = true, optInFlag = false)
+        assertFalse(disabledDebug.liveEnabled)
+        assertEquals(AndroidOAuthConfig.DEV_CLIENT_ID, disabledDebug.oauthConfig.clientId)
+        assertEquals(AndroidOAuthConfig.REDIRECT_URI, disabledDebug.oauthConfig.redirectUri)
+
+        val enabledDebug = AndroidOAuthConfig.forBuild(isDebugBuild = true, optInFlag = true)
+        assertTrue(enabledDebug.liveEnabled)
+        OAuthCallbackValidator.validateConfig(enabledDebug.oauthConfig)
+
+        // Release builds must NEVER enable live OAuth even if opt-in flag is true.
+        val releaseAttempt = AndroidOAuthConfig.forBuild(isDebugBuild = false, optInFlag = true)
+        assertFalse(releaseAttempt.liveEnabled)
+    }
+
+    @Test
+    fun providerErrors_mapClientAndRedirectRejectionToActionableMessagesWithoutEchoingSecrets() {
+        assertEquals(
+            "itch.io rejected this app's OAuth client ID.",
+            OAuthSessionManager.describeProviderError("invalid_client"),
+        )
+        assertEquals(
+            "itch.io rejected this app's OAuth client ID.",
+            OAuthSessionManager.describeProviderError("unauthorized_client"),
+        )
+        assertEquals(
+            "itch.io rejected the Android redirect URI configuration.",
+            OAuthSessionManager.describeProviderError("redirect_uri_mismatch"),
+        )
+        assertEquals(
+            "itch.io rejected the Android redirect URI configuration.",
+            OAuthSessionManager.describeProviderError("invalid_redirect_uri"),
+        )
+        assertEquals(
+            "itch.io rejected the requested OAuth scope.",
+            OAuthSessionManager.describeProviderError("invalid_scope"),
+        )
+        assertEquals(
+            "itch.io rejected the OAuth sign-in request.",
+            OAuthSessionManager.describeProviderError("invalid_request"),
+        )
+        assertEquals(
+            "itch.io sign-in is temporarily unavailable. Please try again.",
+            OAuthSessionManager.describeProviderError("temporarily_unavailable"),
+        )
+        assertEquals(
+            "Authorization provider returned an error.",
+            OAuthSessionManager.describeProviderError("custom_secret_token_should_not_echo"),
+        )
+
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val manager = OAuthSessionManager(config = config, store = store)
+        val started = manager.startSession()
+        val validState = Regex("[?&]state=([^&]+)").find(started.authorizationUrl)?.groupValues?.get(1)!!
+
+        val rejected = manager.handleCallbackUri(
+            "${AndroidOAuthConfig.REDIRECT_URI}?error=redirect_uri_mismatch&state=$validState",
+        )
+        assertEquals(OAuthPhase.FAILED, rejected.phase)
+        assertEquals(OAuthErrorCode.PROVIDER_ERROR.wireCode, rejected.errorCode)
+        assertEquals("itch.io rejected the Android redirect URI configuration.", rejected.errorMessage)
+        assertNull(store.record)
+    }
+
+    @Test
+    fun resetSession_clearsSucceededStateAndStoreForCleanLogoutAndRelogin() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val manager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+
+        // First login succeeds.
+        val firstStart = manager.startSession()
+        val firstState = Regex("[?&]state=([^&]+)").find(firstStart.authorizationUrl)?.groupValues?.get(1)!!
+        val succeeded = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=code-1&state=$firstState")
+        assertEquals(OAuthPhase.SUCCEEDED, succeeded.phase)
+        assertNotNull(succeeded.profile)
+
+        // Logout resets native state back to IDLE with no profile retained.
+        val afterLogout = manager.resetSession()
+        assertEquals(OAuthPhase.IDLE, afterLogout.phase)
+        assertNull(afterLogout.profile)
+        assertNull(afterLogout.sessionId)
+        assertNull(store.record)
+        assertEquals(OAuthPhase.IDLE, manager.getStatus().phase)
+
+        // Second login starts cleanly and completes once.
+        val secondStart = manager.startSession()
+        val secondState = Regex("[?&]state=([^&]+)").find(secondStart.authorizationUrl)?.groupValues?.get(1)!!
+        val secondResult = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=code-2&state=$secondState")
+        assertEquals(OAuthPhase.SUCCEEDED, secondResult.phase)
+        assertEquals(2, transport.callCount.get())
+        assertNull(store.record)
+    }
 }

@@ -64,6 +64,14 @@ describe("OAuth bridge browser fallback", () => {
       }
     );
     await assert.rejects(
+      () => oauth.resetSession(),
+      (err: unknown) => {
+        assert.ok(err instanceof UnsupportedInBrowserError);
+        assert.equal(err.capability, "oauth.resetSession");
+        return true;
+      }
+    );
+    await assert.rejects(
       () => oauth.getStatus(),
       (err: unknown) => {
         assert.ok(err instanceof UnsupportedInBrowserError);
@@ -213,6 +221,13 @@ describe("OAuth bridge sanitization and forwarding", () => {
           liveEnabled: true,
         };
       },
+      resetOAuthSession: async () =>
+        ({
+          ...DEFAULT_OAUTH_STATUS,
+          phase: "IDLE",
+          liveEnabled: true,
+          cookie: "MUST_BE_STRIPPED",
+        } as unknown as OAuthStatus),
       getOAuthStatus: async () => DEFAULT_OAUTH_STATUS,
       addListener: async (_event, fn) => {
         listenerFn = fn;
@@ -225,6 +240,11 @@ describe("OAuth bridge sanitization and forwarding", () => {
 
     await bridge.cancelLogin({ sessionId: "  sess-2  " });
     assert.deepEqual(capturedCancel, { sessionId: "sess-2" });
+
+    const resetStatus = await bridge.resetSession();
+    assert.equal(resetStatus.phase, "IDLE");
+    assert.equal(resetStatus.profile, null);
+    assert.equal(JSON.stringify(resetStatus).includes("MUST_BE_STRIPPED"), false);
 
     const observed: OAuthStatus[] = [];
     await bridge.addStateListener((s) => observed.push(s));

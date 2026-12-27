@@ -597,10 +597,10 @@ class OAuthFoundationTest {
                 OAuthPhase.EXPIRED,
             ),
             OAuthPhase.EXCHANGING to setOf(OAuthPhase.SUCCEEDED, OAuthPhase.CANCELLED, OAuthPhase.FAILED),
-            OAuthPhase.SUCCEEDED to setOf(OAuthPhase.PENDING),
-            OAuthPhase.CANCELLED to setOf(OAuthPhase.PENDING),
-            OAuthPhase.FAILED to setOf(OAuthPhase.PENDING),
-            OAuthPhase.EXPIRED to setOf(OAuthPhase.PENDING),
+            OAuthPhase.SUCCEEDED to setOf(OAuthPhase.PENDING, OAuthPhase.IDLE),
+            OAuthPhase.CANCELLED to setOf(OAuthPhase.PENDING, OAuthPhase.IDLE),
+            OAuthPhase.FAILED to setOf(OAuthPhase.PENDING, OAuthPhase.IDLE),
+            OAuthPhase.EXPIRED to setOf(OAuthPhase.PENDING, OAuthPhase.IDLE),
         )
 
         for (from in OAuthPhase.entries) {
