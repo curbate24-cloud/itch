@@ -273,7 +273,7 @@ class OAuthFoundationTest {
     }
 
     @Test
-    fun sessionManager_stateMismatchFailsAndClearsStoreWithoutCallingExchanger() {
+    fun sessionManager_stateMismatchPreservesPendingSessionWithoutCallingExchanger() {
         val store = InMemoryPendingStore()
         val exchanger = FakeExchanger { OAuthExchangeResult.Success(sampleProfile) }
         val manager = OAuthSessionManager(
@@ -282,12 +282,19 @@ class OAuthFoundationTest {
             rpcExchanger = exchanger,
         )
 
-        manager.startSession()
+        val started = manager.startSession()
+        val validState = extractQueryParam(started.authorizationUrl, "state")!!
         val status = manager.handleCallbackUri("testapp://oauth/callback?code=test-code&state=wrong-state")
 
-        assertEquals(OAuthPhase.FAILED, status.phase)
+        assertEquals(OAuthPhase.PENDING, status.phase)
         assertEquals(OAuthErrorCode.STATE_MISMATCH.wireCode, status.errorCode)
         assertEquals(0, exchanger.calls.get())
+        assertNotNull(store.record)
+
+        // Legitimate callback with matching state still succeeds once.
+        val completed = manager.handleCallbackUri("testapp://oauth/callback?code=real-code&state=$validState")
+        assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
+        assertEquals(1, exchanger.calls.get())
         assertNull(store.record)
     }
 
@@ -583,6 +590,7 @@ class OAuthFoundationTest {
                 OAuthPhase.EXPIRED,
             ),
             OAuthPhase.VALIDATING to setOf(
+                OAuthPhase.PENDING,
                 OAuthPhase.EXCHANGING,
                 OAuthPhase.CANCELLED,
                 OAuthPhase.FAILED,
@@ -632,15 +640,22 @@ class OAuthFoundationTest {
             )
         }
 
-        // Also ensure malformed callback fails closed inside OAuthSessionManager.
+        // Also ensure malformed callback rejects without consuming a valid PENDING session.
         val store = InMemoryPendingStore()
         val exchanger = FakeExchanger { OAuthExchangeResult.Success(sampleProfile) }
         val manager = OAuthSessionManager(config = testConfig, store = store, rpcExchanger = exchanger)
-        manager.startSession()
+        val started = manager.startSession()
+        val validState = extractQueryParam(started.authorizationUrl, "state")!!
         val status = manager.handleCallbackUri("testapp://oauth/callback?code=%C3&state=ok")
-        assertEquals(OAuthPhase.FAILED, status.phase)
+        assertEquals(OAuthPhase.PENDING, status.phase)
         assertEquals(OAuthErrorCode.INVALID_CALLBACK.wireCode, status.errorCode)
         assertEquals(0, exchanger.calls.get())
+        assertNotNull(store.record)
+
+        // Legitimate callback arriving afterwards still completes once.
+        val completed = manager.handleCallbackUri("testapp://oauth/callback?code=valid&state=$validState")
+        assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
+        assertEquals(1, exchanger.calls.get())
         assertNull(store.record)
     }
 

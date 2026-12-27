@@ -48,6 +48,20 @@ class OAuthSessionManager(
     }
 
     /**
+     * Idempotently reconciles persisted pending/interrupted state once without wiping
+     * an already-recovered or already-completed in-memory session.
+     *
+     * Safe to run on startup concurrently with cold-start callback delivery.
+     */
+    fun recoverIfNeeded(): OAuthStatusSnapshot {
+        synchronized(lock) {
+            ensureRecoveredLocked()
+            reconcileExpiryLocked()
+            return currentStatus
+        }
+    }
+
+    /**
      * Starts a new OAuth PKCE session and returns the native-only authorization URL.
      *
      * Rejects with [OAuthSessionException] carrying [OAuthErrorCode.ALREADY_IN_PROGRESS]
@@ -216,8 +230,10 @@ class OAuthSessionManager(
             val validation = OAuthCallbackValidator.validateCallbackUri(rawUri, config)
             when (validation) {
                 is OAuthCallbackValidator.ValidationResult.Rejected -> {
-                    failActiveSessionLocked(
+                    // Reject unsolicited/malformed callbacks without consuming a valid PENDING session.
+                    rejectWithoutConsumingLocked(
                         sessionId = record.sessionId,
+                        expiresAtMs = record.expiresAtMs,
                         errorCode = validation.errorCode,
                         message = validation.safeMessage,
                         digestToRecord = callbackDigest,
@@ -227,8 +243,9 @@ class OAuthSessionManager(
 
                 is OAuthCallbackValidator.ValidationResult.ProviderError -> {
                     if (!OAuthPkce.constantTimeEquals(record.state, validation.state)) {
-                        failActiveSessionLocked(
+                        rejectWithoutConsumingLocked(
                             sessionId = record.sessionId,
+                            expiresAtMs = record.expiresAtMs,
                             errorCode = OAuthErrorCode.STATE_MISMATCH,
                             message = "Sign-in state validation failed.",
                             digestToRecord = callbackDigest,
@@ -260,8 +277,9 @@ class OAuthSessionManager(
 
                 is OAuthCallbackValidator.ValidationResult.ValidCode -> {
                     if (!OAuthPkce.constantTimeEquals(record.state, validation.state)) {
-                        failActiveSessionLocked(
+                        rejectWithoutConsumingLocked(
                             sessionId = record.sessionId,
+                            expiresAtMs = record.expiresAtMs,
                             errorCode = OAuthErrorCode.STATE_MISMATCH,
                             message = "Sign-in state validation failed.",
                             digestToRecord = callbackDigest,
@@ -585,6 +603,25 @@ class OAuthSessionManager(
         )
     }
 
+    private fun rejectWithoutConsumingLocked(
+        sessionId: String,
+        expiresAtMs: Long,
+        errorCode: OAuthErrorCode,
+        message: String,
+        digestToRecord: String,
+    ) {
+        recordDigestLocked(digestToRecord)
+        transitionLocked(
+            to = OAuthPhase.PENDING,
+            sessionId = sessionId,
+            expiresAtMs = expiresAtMs,
+            profile = null,
+            errorCode = errorCode,
+            errorMessage = message,
+            retryAllowed = true,
+        )
+    }
+
     private fun recordDigestLocked(digest: String) {
         if (handledCallbackDigests.contains(digest)) return
         while (handledCallbackDigests.size >= maxDedupEntries) {
@@ -652,6 +689,7 @@ class OAuthSessionManager(
                 OAuthPhase.EXPIRED,
             ),
             OAuthPhase.VALIDATING to setOf(
+                OAuthPhase.PENDING,
                 OAuthPhase.EXCHANGING,
                 OAuthPhase.CANCELLED,
                 OAuthPhase.FAILED,

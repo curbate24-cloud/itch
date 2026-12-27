@@ -386,4 +386,315 @@ class OAuthIntegrationTest {
         assertNull(store.record)
         assertEquals(1, transport.callCount.get())
     }
+
+    @Test
+    fun callbackRouter_ignoresLaunchedFromHistoryIntentWithoutCachingDigest() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val router = OAuthCallbackRouter(config)
+        val callbackUri = "${AndroidOAuthConfig.REDIRECT_URI}?code=history-code&state=history-state"
+        val flagNewTask = 0x10000000
+
+        // Intent launched from Recents/history must be ignored even when action/URI match.
+        assertEquals(
+            OAuthCallbackRouter.RouteDecision.Ignore,
+            router.evaluateIntent(
+                action = OAuthCallbackRouter.ACTION_VIEW,
+                rawUri = callbackUri,
+                flags = OAuthCallbackRouter.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY or flagNewTask,
+            ),
+        )
+
+        // A genuine non-history intent with the same URI is still evaluated (not poisoned in cache).
+        val freshDecision = router.evaluateIntent(
+            action = OAuthCallbackRouter.ACTION_VIEW,
+            rawUri = callbackUri,
+            flags = flagNewTask,
+        )
+        assertTrue(freshDecision is OAuthCallbackRouter.RouteDecision.Dispatch)
+    }
+
+    @Test
+    fun coldStartRecovery_recoverIfNeededDoesNotWipeCompletedCallback() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val clock = MutableClock()
+        val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+
+        val starter = OAuthSessionManager(config = config, store = store, clock = clock)
+        val start = starter.startSession()
+        val state = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+
+        // Simulate cold-start manager where handleCallbackUri acquires lock before recoverIfNeeded.
+        val coldStartManager = OAuthSessionManager(
+            config = config,
+            store = store,
+            rpcExchanger = exchanger,
+            clock = clock,
+        )
+        val callbackUri = "${AndroidOAuthConfig.REDIRECT_URI}?code=cold-start-code&state=$state"
+        val completed = coldStartManager.handleCallbackUri(callbackUri)
+        assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
+
+        // Subsequent recoverIfNeeded() must NOT wipe SUCCEEDED back to IDLE.
+        val afterRecover = coldStartManager.recoverIfNeeded()
+        assertEquals(OAuthPhase.SUCCEEDED, afterRecover.phase)
+        assertEquals("indie_dev", afterRecover.profile?.user?.username)
+        assertEquals(1, transport.callCount.get())
+        assertNull(store.record)
+    }
+
+    @Test
+    fun warmAndBackgroundCallback_resumesPersistedPendingSessionAndCompletesOnce() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val clock = MutableClock()
+        val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val router = OAuthCallbackRouter(config)
+
+        // Session started before app moved to background / process killed.
+        val preKillManager = OAuthSessionManager(config = config, store = store, clock = clock)
+        val start = preKillManager.startSession()
+        val state = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        assertNotNull(store.record)
+
+        // App restarts from background, runs recoverIfNeeded(), then receives callback.
+        val resumedManager = OAuthSessionManager(
+            config = config,
+            store = store,
+            rpcExchanger = exchanger,
+            clock = clock,
+        )
+        assertEquals(OAuthPhase.PENDING, resumedManager.recoverIfNeeded().phase)
+
+        val callbackUri = "${AndroidOAuthConfig.REDIRECT_URI}?code=bg-code&state=$state"
+        val first = router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, callbackUri)
+            as OAuthCallbackRouter.RouteDecision.Dispatch
+        val result = resumedManager.handleCallbackUri(first.rawUri)
+        assertEquals(OAuthPhase.SUCCEEDED, result.phase)
+        assertEquals(1, transport.callCount.get())
+        assertNull(store.record)
+
+        // Warm duplicate delivery is blocked by router.
+        assertEquals(
+            OAuthCallbackRouter.RouteDecision.Duplicate,
+            router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, callbackUri),
+        )
+        assertEquals(1, transport.callCount.get())
+    }
+
+    @Test
+    fun invalidAndMismatchedCallbacks_doNotConsumeValidPendingSession() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val router = OAuthCallbackRouter(config)
+        val manager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+
+        val start = manager.startSession()
+        val validState = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        val originalRecord = store.record
+        assertNotNull(originalRecord)
+
+        // 1. Unrelated scheme/host/path rejected by router before reaching session manager.
+        assertEquals(
+            OAuthCallbackRouter.RouteDecision.Ignore,
+            router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, "itch://oauth-callback?code=evil&state=$validState"),
+        )
+        assertEquals(OAuthPhase.PENDING, manager.getStatus().phase)
+        assertEquals(originalRecord, store.record)
+
+        // 2. Malformed UTF-8 callback rejected without consuming PENDING session.
+        val badUtf8 = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=%C3&state=$validState")
+        assertEquals(OAuthPhase.PENDING, badUtf8.phase)
+        assertEquals(OAuthErrorCode.INVALID_CALLBACK.wireCode, badUtf8.errorCode)
+        assertEquals(originalRecord, store.record)
+
+        // 3. Wrong state on code callback rejected without consuming PENDING session.
+        val wrongState = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=evil&state=wrong-state")
+        assertEquals(OAuthPhase.PENDING, wrongState.phase)
+        assertEquals(OAuthErrorCode.STATE_MISMATCH.wireCode, wrongState.errorCode)
+        assertEquals(originalRecord, store.record)
+
+        // 4. Spoofed access_denied with wrong state rejected without consuming PENDING session.
+        val spoofedCancel = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?error=access_denied&state=wrong")
+        assertEquals(OAuthPhase.PENDING, spoofedCancel.phase)
+        assertEquals(OAuthErrorCode.STATE_MISMATCH.wireCode, spoofedCancel.errorCode)
+        assertEquals(originalRecord, store.record)
+
+        // 5. Missing code rejected without consuming PENDING session.
+        val missingCode = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?state=$validState")
+        assertEquals(OAuthPhase.PENDING, missingCode.phase)
+        assertEquals(OAuthErrorCode.INVALID_CALLBACK.wireCode, missingCode.errorCode)
+        assertEquals(originalRecord, store.record)
+        assertEquals(0, transport.callCount.get())
+
+        // 6. Real callback still succeeds exactly once and clears storage.
+        val realCallback = "${AndroidOAuthConfig.REDIRECT_URI}?code=real-code&state=$validState"
+        val completed = manager.handleCallbackUri(realCallback)
+        assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
+        assertNull(completed.errorCode)
+        assertNull(completed.errorMessage)
+        assertEquals(1, transport.callCount.get())
+        assertNull(store.record)
+    }
+
+    @Test
+    fun concurrentDuplicateCallbacks_throughRouterAndManagerExecuteExchangeExactlyOnce() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val entered = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val transport = FakeTransport(
+            onCall = { _, _, _, _ ->
+                entered.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                sampleButlerSuccessResponse()
+            },
+        )
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val router = OAuthCallbackRouter(config)
+        val manager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+
+        val start = manager.startSession()
+        val state = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        val callbackUri = "${AndroidOAuthConfig.REDIRECT_URI}?code=race-code&state=$state"
+
+        val startGate = CountDownLatch(1)
+        val dispatchCount = AtomicInteger(0)
+        val duplicateCount = AtomicInteger(0)
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val futures = (1..4).map {
+                pool.submit {
+                    startGate.await(5, TimeUnit.SECONDS)
+                    when (val decision = router.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, callbackUri)) {
+                        is OAuthCallbackRouter.RouteDecision.Dispatch -> {
+                            dispatchCount.incrementAndGet()
+                            manager.handleCallbackUri(decision.rawUri)
+                        }
+
+                        OAuthCallbackRouter.RouteDecision.Duplicate -> {
+                            duplicateCount.incrementAndGet()
+                        }
+
+                        OAuthCallbackRouter.RouteDecision.Ignore -> Unit
+                    }
+                }
+            }
+            startGate.countDown()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            allowFinish.countDown()
+            futures.forEach { it.get(5, TimeUnit.SECONDS) }
+
+            assertEquals(1, dispatchCount.get())
+            assertEquals(3, duplicateCount.get())
+            assertEquals(1, transport.callCount.get())
+            assertEquals(OAuthPhase.SUCCEEDED, manager.getStatus().phase)
+            assertNull(store.record)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun callbackDuringCancelAndAfterCancel_neverExchangesAndRedactsSecrets() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val manager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+
+        val start = manager.startSession()
+        val state = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        val secretCode = "never-exchange-after-cancel-secret"
+
+        assertEquals(OAuthPhase.CANCELLED, manager.cancelSession().phase)
+        assertNull(store.record)
+
+        val late = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=$secretCode&state=$state")
+        assertEquals(OAuthPhase.CANCELLED, late.phase)
+        assertEquals(0, transport.callCount.get())
+        assertFalse(late.toString().contains(secretCode))
+        assertFalse(late.toString().contains(state))
+        assertFalse(late.toString().contains("NEVER_EXPOSE_THIS_COOKIE"))
+    }
+
+    @Test
+    fun callbackDuringExchanging_preservesActiveExchangeAndExecutesOnce() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val entered = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val transport = FakeTransport(
+            onCall = { _, _, _, _ ->
+                entered.countDown()
+                allowFinish.await(5, TimeUnit.SECONDS)
+                sampleButlerSuccessResponse()
+            },
+        )
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val manager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+
+        val start = manager.startSession()
+        val state = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val firstFuture = pool.submit<OAuthStatusSnapshot> {
+                manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=first-code&state=$state")
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+
+            // Second distinct callback arriving mid-EXCHANGING must not interfere or start another exchange.
+            val midFlight = manager.handleCallbackUri("${AndroidOAuthConfig.REDIRECT_URI}?code=second-code&state=$state")
+            assertEquals(OAuthPhase.EXCHANGING, midFlight.phase)
+            assertEquals(1, transport.callCount.get())
+
+            allowFinish.countDown()
+            val completed = firstFuture.get(5, TimeUnit.SECONDS)
+            assertEquals(OAuthPhase.SUCCEEDED, completed.phase)
+            assertEquals(1, transport.callCount.get())
+            assertNull(store.record)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun activityRecreationReplay_withFreshRouterAfterCompletion_neverReplaysOrLeaksSecrets() {
+        val config = AndroidOAuthConfig.defaultConfig().oauthConfig
+        val store = InMemoryPendingStore()
+        val transport = FakeTransport(onCall = { _, _, _, _ -> sampleButlerSuccessResponse() })
+        val exchanger = ButlerOAuthRpcExchanger(transport)
+        val manager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+
+        val start = manager.startSession()
+        val state = Regex("[?&]state=([^&]+)").find(start.authorizationUrl)?.groupValues?.get(1)!!
+        val secretCode = "recreated-replay-secret-code"
+        val callbackUri = "${AndroidOAuthConfig.REDIRECT_URI}?code=$secretCode&state=$state"
+
+        val firstRouter = OAuthCallbackRouter(config)
+        val firstDispatch = firstRouter.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, callbackUri)
+            as OAuthCallbackRouter.RouteDecision.Dispatch
+        assertEquals(OAuthPhase.SUCCEEDED, manager.handleCallbackUri(firstDispatch.rawUri).phase)
+        assertEquals(1, transport.callCount.get())
+
+        // Simulate Activity recreation (new router instance with empty digest cache, new manager reading empty store).
+        val recreatedRouter = OAuthCallbackRouter(config)
+        val replayedDispatch = recreatedRouter.evaluateIntent(OAuthCallbackRouter.ACTION_VIEW, callbackUri)
+            as OAuthCallbackRouter.RouteDecision.Dispatch
+        val recreatedManager = OAuthSessionManager(config = config, store = store, rpcExchanger = exchanger)
+        val replayedStatus = recreatedManager.handleCallbackUri(replayedDispatch.rawUri)
+
+        assertEquals(OAuthPhase.IDLE, replayedStatus.phase)
+        assertEquals(OAuthErrorCode.NO_PENDING_SESSION.wireCode, replayedStatus.errorCode)
+        assertEquals(1, transport.callCount.get())
+        assertNull(store.record)
+        assertFalse(replayedDispatch.toString().contains(secretCode))
+        assertFalse(replayedStatus.toString().contains(secretCode))
+        assertFalse(replayedStatus.toString().contains(state))
+        assertFalse(replayedStatus.toString().contains("NEVER_EXPOSE_THIS_COOKIE"))
+    }
 }

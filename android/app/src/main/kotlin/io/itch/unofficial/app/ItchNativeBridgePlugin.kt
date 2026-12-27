@@ -113,6 +113,16 @@ class ItchNativeBridgePlugin : Plugin() {
         }
     }
 
+    // Dedicated FIFO executor for OAuth recovery, start, status, and callback processing so
+    // cold-start recovery always precedes queued callbacks and events stay strictly ordered.
+    // Note: cancelOAuthLogin intentionally runs on `executor` so it can cancel an active RPC
+    // blocking `oauthExecutor` without deadlocking.
+    private val oauthExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "itch-oauth-serial").apply {
+            isDaemon = true
+        }
+    }
+
     @Volatile
     private var destroyed = false
 
@@ -166,11 +176,12 @@ class ItchNativeBridgePlugin : Plugin() {
         })
 
         // Reconcile any persisted pending/interrupted OAuth session off the main thread.
+        // Queued on oauthExecutor so it executes strictly before any cold-start callback intent.
         try {
-            executor.execute {
+            oauthExecutor.execute {
                 if (destroyed) return@execute
                 try {
-                    val snapshot = oauthSessionManager.recoverAfterProcessRestart()
+                    val snapshot = oauthSessionManager.recoverIfNeeded()
                     if (snapshot.phase != OAuthPhase.IDLE) {
                         emitOAuthState(snapshot)
                     }
@@ -195,7 +206,11 @@ class ItchNativeBridgePlugin : Plugin() {
         if (!::oauthCallbackRouter.isInitialized || !::oauthSessionManager.isInitialized) {
             return
         }
-        val decision = oauthCallbackRouter.evaluateIntent(intent.action, intent.dataString)
+        val decision = oauthCallbackRouter.evaluateIntent(
+            action = intent.action,
+            rawUri = intent.dataString,
+            flags = intent.flags,
+        )
         when (decision) {
             OAuthCallbackRouter.RouteDecision.Ignore -> return
 
@@ -208,7 +223,7 @@ class ItchNativeBridgePlugin : Plugin() {
                 clearOAuthIntentData(intent)
                 if (destroyed) return
                 try {
-                    executor.execute {
+                    oauthExecutor.execute {
                         if (destroyed) return@execute
                         try {
                             val snapshot = oauthSessionManager.handleCallbackUri(decision.rawUri)
@@ -235,6 +250,7 @@ class ItchNativeBridgePlugin : Plugin() {
         try {
             intent.data = null
             intent.action = Intent.ACTION_MAIN
+            intent.replaceExtras(android.os.Bundle())
         } catch (_: Exception) {
             // Best-effort clearing.
         }
@@ -316,6 +332,7 @@ class ItchNativeBridgePlugin : Plugin() {
         }
 
         safOperationRegistry.cancelAll()
+        oauthExecutor.shutdownNow()
         executor.shutdownNow()
         super.handleOnDestroy()
     }
@@ -337,6 +354,7 @@ class ItchNativeBridgePlugin : Plugin() {
     private fun runInBackground(
         call: PluginCall,
         capability: String,
+        targetExecutor: ExecutorService = executor,
         onRejected: (() -> Unit)? = null,
         block: () -> Unit,
     ) {
@@ -351,7 +369,7 @@ class ItchNativeBridgePlugin : Plugin() {
             return
         }
         try {
-            executor.execute {
+            targetExecutor.execute {
                 if (destroyed) {
                     onRejected?.invoke()
                     return@execute
@@ -1143,7 +1161,7 @@ class ItchNativeBridgePlugin : Plugin() {
         }
 
         val forceReplace = call.getBoolean("forceReplace") ?: false
-        runInBackground(call, "oauth.startLogin") {
+        runInBackground(call, "oauth.startLogin", targetExecutor = oauthExecutor) {
             val startResult = try {
                 oauthSessionManager.startSession(forceReplace = forceReplace)
             } catch (ex: OAuthSessionException) {
@@ -1249,7 +1267,7 @@ class ItchNativeBridgePlugin : Plugin() {
 
     @PluginMethod
     fun getOAuthStatus(call: PluginCall) {
-        runInBackground(call, "oauth.getStatus") {
+        runInBackground(call, "oauth.getStatus", targetExecutor = oauthExecutor) {
             val snapshot = oauthSessionManager.getStatus()
             call.resolve(serializeOAuthStatus(snapshot))
         }

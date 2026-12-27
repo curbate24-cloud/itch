@@ -38,12 +38,16 @@ class OAuthCallbackRouter(
     private val recentDigests = LinkedHashSet<String>()
 
     /**
-     * Evaluates an incoming Android intent `(action, dataString)`.
+     * Evaluates an incoming Android intent `(action, dataString, flags)`.
      *
      * Marks dispatched callback URIs as seen by SHA-256 digest atomically so duplicate
-     * warm-start or rotation-replayed intents are safely suppressed.
+     * warm-start or rotation-replayed intents are safely suppressed. Intents launched from
+     * Android's task history (`FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`) are always ignored.
      */
-    fun evaluateIntent(action: String?, rawUri: String?): RouteDecision {
+    fun evaluateIntent(action: String?, rawUri: String?, flags: Int = 0): RouteDecision {
+        if ((flags and FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return RouteDecision.Ignore
+        }
         if (action != ACTION_VIEW || rawUri.isNullOrBlank()) {
             return RouteDecision.Ignore
         }
@@ -81,6 +85,7 @@ class OAuthCallbackRouter(
 
     companion object {
         const val ACTION_VIEW = "android.intent.action.VIEW"
+        const val FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY = 0x00100000
         const val DEFAULT_MAX_RECENT_DIGESTS = 32
 
         /**
