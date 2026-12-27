@@ -8,6 +8,12 @@ import {
   UnsupportedInBrowserError,
 } from "web/errors";
 import { androidBridge, isAndroidNative } from "web/native-bridge";
+import { advanceAuthEpoch } from "web/session-lifecycle";
+import {
+  refreshAndroidDownloads,
+  registerAndroidDownloadReactors,
+  resetDownloadsOnLogout,
+} from "web/reactors/downloads";
 
 /**
  * Classification of upstream `src/main/reactors/*` for the Android/Capacitor port:
@@ -369,7 +375,15 @@ function registerAuthReactors(watcher: Watcher) {
     store.dispatch(actions.requestLogout({}));
   });
 
+  watcher.on(actions.loginSucceeded, async (store) => {
+    if (isAndroidNative()) {
+      void refreshAndroidDownloads(store);
+    }
+  });
+
   watcher.on(actions.requestLogout, async (store) => {
+    advanceAuthEpoch();
+    await resetDownloadsOnLogout(store);
     if (isAndroidNative()) {
       try {
         await androidBridge.resetOAuthSession();
@@ -387,6 +401,7 @@ export function registerWebReactors(watcher: Watcher) {
   registerModalReactors(watcher);
   registerNavigationReactors(watcher);
   registerAuthReactors(watcher);
+  registerAndroidDownloadReactors(watcher);
   registerUnsupportedNativeReactors(watcher);
   watcher.validate();
 }

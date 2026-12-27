@@ -1,0 +1,148 @@
+/* Phase 3H responsive Android mobile adaptations.
+ * Preserves the original itch.io visual palette, typography, and desktop layout
+ * above 720px while enabling a collapsible sidebar drawer, safe-area padding,
+ * and >= 44px touch targets on narrow phone screens.
+ */
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  background: #141414;
+  overscroll-behavior: contain;
+}
+
+.android-mobile-topbar {
+  display: none;
+}
+
+.android-drawer-backdrop {
+  display: none;
+}
+
+.android-hub-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+@media (max-width: 720px) {
+  .android-mobile-shell {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    box-sizing: border-box;
+    background: #141414;
+  }
+
+  .android-mobile-topbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 48px;
+    padding: 4px 8px;
+    background: #141414;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
+    z-index: 60;
+  }
+
+  .android-mobile-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 10px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--base-text, #f4f4f4);
+    font-size: 16px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: rgba(255, 255, 255, 0.12);
+  }
+
+  .android-mobile-icon-btn:active {
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .android-mobile-icon-btn:disabled {
+    opacity: 0.35;
+  }
+
+  .android-mobile-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--base-text, #f4f4f4);
+  }
+
+  .android-hub-shell {
+    overflow: hidden;
+  }
+
+  .android-hub-shell #sidebar {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: min(82vw, 280px);
+    max-width: 100%;
+    z-index: 80;
+    transform: translateX(-105%);
+    transition: transform 0.2s ease-out;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.65);
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .android-hub-shell[data-drawer-open="true"] #sidebar {
+    transform: translateX(0);
+  }
+
+  .android-hub-shell[data-drawer-open="true"] .android-drawer-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 70;
+    background: rgba(0, 0, 0, 0.55);
+    border: none;
+    padding: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  /* Ensure comfortable >= 44px touch targets on narrow screens */
+  #sidebar a,
+  #sidebar button,
+  #oauth-login-button,
+  .android-hub-shell .meat-tab button {
+    min-height: 44px;
+  }
+
+  .android-hub-shell .meat-tab {
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
+
+  .android-hub-shell > div > :last-child {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+}

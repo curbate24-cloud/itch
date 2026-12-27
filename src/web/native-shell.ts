@@ -48,3 +48,26 @@ export async function hideNativeSplash(): Promise<void> {
     // Non-fatal
   }
 }
+
+declare global {
+  interface Window {
+    __itchHandleAndroidBack?: () => boolean;
+  }
+}
+
+/**
+ * Registers a callback invoked by MainActivity's OnBackPressedCallback.
+ * Returning `true` consumes the Back press inside the app; returning `false`
+ * delegates to Android default back/exit behavior.
+ */
+export function registerAndroidBackHandler(handler: () => boolean): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+  window.__itchHandleAndroidBack = handler;
+  return () => {
+    if (window.__itchHandleAndroidBack === handler) {
+      delete window.__itchHandleAndroidBack;
+    }
+  };
+}

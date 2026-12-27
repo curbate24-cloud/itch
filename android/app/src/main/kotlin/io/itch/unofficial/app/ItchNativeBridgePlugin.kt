@@ -13,11 +13,10 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
-import io.itch.unofficial.app.oauth.AndroidOAuthConfig
+import io.itch.unofficial.app.downloads.AndroidDownloadManager
 import io.itch.unofficial.app.oauth.ButlerOAuthRpcExchanger
 import io.itch.unofficial.app.oauth.OAuthCallbackRouter
 import io.itch.unofficial.app.oauth.OAuthConfigurationException
-import io.itch.unofficial.app.oauth.OAuthEncryptedStore
 import io.itch.unofficial.app.oauth.OAuthErrorCode
 import io.itch.unofficial.app.oauth.OAuthPhase
 import io.itch.unofficial.app.oauth.OAuthRuntimeErrorCodes
@@ -127,6 +126,8 @@ class ItchNativeBridgePlugin : Plugin() {
     private var destroyed = false
 
     private var butlerListenerToken: Int? = null
+    private var downloadListener: AndroidDownloadManager.EventSink? = null
+    private lateinit var sessionHost: AuthenticatedSessionHost
     private lateinit var butlerManager: ButlerProcessManager
     private lateinit var safManager: SafDirectoryManager
     private lateinit var safFileOps: SafFileOperations
@@ -134,22 +135,27 @@ class ItchNativeBridgePlugin : Plugin() {
     private lateinit var oauthCallbackRouter: OAuthCallbackRouter
     private lateinit var oauthExchanger: ButlerOAuthRpcExchanger
     private lateinit var oauthSessionManager: OAuthSessionManager
+    private lateinit var downloadManager: AndroidDownloadManager
     private val safOperationRegistry = SafOperationRegistry()
     private val directoryPickerActive = AtomicBoolean(false)
 
     override fun load() {
         super.load()
-        butlerManager = ButlerProcessManager.getInstance(context)
-        safManager = SafDirectoryManager(context.applicationContext)
-        safFileOps = SafFileOperations(context.applicationContext, safManager)
-        runtimeOAuthConfig = AndroidOAuthConfig.forBuild()
-        oauthCallbackRouter = OAuthCallbackRouter(runtimeOAuthConfig.oauthConfig)
-        oauthExchanger = ButlerOAuthRpcExchanger.forButlerProcessManager(butlerManager)
-        oauthSessionManager = OAuthSessionManager(
-            config = runtimeOAuthConfig.oauthConfig,
-            store = OAuthEncryptedStore.forNoBackupDir(context.applicationContext),
-            rpcExchanger = oauthExchanger,
-        )
+        sessionHost = AuthenticatedSessionHost.getInstance(context.applicationContext)
+        butlerManager = sessionHost.butlerManager
+        safManager = sessionHost.safManager
+        safFileOps = sessionHost.safFileOps
+        runtimeOAuthConfig = sessionHost.runtimeOAuthConfig
+        oauthCallbackRouter = sessionHost.oauthCallbackRouter
+        oauthExchanger = sessionHost.oauthExchanger
+        oauthSessionManager = sessionHost.oauthSessionManager
+        downloadManager = sessionHost.downloadManager
+        val listener = AndroidDownloadManager.EventSink { snapshot ->
+            if (destroyed) return@EventSink
+            notifyListeners("downloadProgress", JSObject.fromJSONObject(snapshot.toJson()))
+        }
+        downloadListener = listener
+        sessionHost.addDownloadListener(listener)
         butlerListenerToken = butlerManager.addListener(object : ButlerProcessManager.EventListener {
             override fun onStateChanged(status: ButlerProcessManager.StatusSnapshot) {
                 if (destroyed) return
@@ -303,6 +309,12 @@ class ItchNativeBridgePlugin : Plugin() {
 
     override fun handleOnDestroy() {
         destroyed = true
+        downloadListener?.let { listener ->
+            if (::sessionHost.isInitialized) {
+                sessionHost.removeDownloadListener(listener)
+            }
+        }
+        downloadListener = null
         butlerListenerToken?.let { token ->
             if (::butlerManager.isInitialized) {
                 butlerManager.removeListener(token)
@@ -310,24 +322,29 @@ class ItchNativeBridgePlugin : Plugin() {
         }
         butlerListenerToken = null
 
-        // Preserve the single shared Butler daemon across Activity recreation
-        // (orientation/locale/config changes). Stop only when the Activity is
-        // genuinely finishing.
+        // Preserve the single shared Butler daemon, authenticated OAuth session snapshot,
+        // and active downloads across Activity recreation (orientation/locale/config changes).
+        // Stop and clean up only when the Activity is genuinely finishing.
         val changingConfig = activity?.isChangingConfigurations == true
         val finishing = activity?.isFinishing == true
         if (!changingConfig) {
             directoryPickerActive.set(false)
         }
-        if (!changingConfig && finishing && ::butlerManager.isInitialized) {
-            Thread({
-                try {
-                    butlerManager.stop()
-                } catch (_: Throwable) {
-                    // Best-effort cleanup on app exit.
+        if (!changingConfig && finishing) {
+            if (::downloadManager.isInitialized) {
+                downloadManager.cancelAllForLogout()
+            }
+            if (::butlerManager.isInitialized) {
+                Thread({
+                    try {
+                        butlerManager.stop()
+                    } catch (_: Throwable) {
+                        // Best-effort cleanup on app exit.
+                    }
+                }, "butler-shutdown").apply {
+                    isDaemon = true
+                    start()
                 }
-            }, "butler-shutdown").apply {
-                isDaemon = true
-                start()
             }
         }
 
@@ -436,8 +453,10 @@ class ItchNativeBridgePlugin : Plugin() {
             put("pathKind", "deferred")
             put("butlerdCall", "implemented")
             put("butlerLifecycle", "implemented")
+            put("butlerCancelAll", "implemented")
             put("safDirectory", "implemented")
             put("safFileOperations", "implemented")
+            put("androidDownloads", "implemented")
             put("oauthLogin", "implemented")
             put("getPathForFile", "unsupported")
             put("getGPUFeatureStatus", "unsupported")
@@ -1098,6 +1117,71 @@ class ItchNativeBridgePlugin : Plugin() {
     }
 
     @PluginMethod
+    fun butlerCancelAll(call: PluginCall) {
+        val reason = call.getString("reason")?.trim()?.takeIf { it.isNotEmpty() } ?: "Cancelled by caller"
+        val cancelledCount = butlerManager.cancelAllRequests(reason)
+        call.resolve(JSObject().put("cancelledCount", cancelledCount))
+    }
+
+    // -------------------------------------------------------------------------
+    // PHASE 3H: ANDROID TWO-STAGE DOWNLOAD FOUNDATION (POSIX staging -> SAF)
+    // -------------------------------------------------------------------------
+
+    @PluginMethod
+    fun downloadExportToSaf(call: PluginCall) {
+        val downloadId = call.getString("downloadId").orEmpty()
+        val stagedRelativePath = call.getString("stagedRelativePath").orEmpty()
+        val treeUri = call.getString("treeUri").orEmpty()
+        val destinationName = call.getString("destinationName").orEmpty()
+        val mimeType = call.getString("mimeType")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "application/octet-stream"
+        val expectedSha256 = call.getString("expectedSha256")?.trim()?.takeIf { it.isNotEmpty() }
+        val deleteStagedOnSuccess = call.getBoolean("deleteStagedOnSuccess") ?: false
+
+        runInBackground(call, "downloads.exportToSaf") {
+            val snapshot = downloadManager.exportStagedFileToSaf(
+                AndroidDownloadManager.ExportRequest(
+                    downloadId = downloadId,
+                    stagedRelativePath = stagedRelativePath,
+                    treeUri = treeUri,
+                    destinationName = destinationName,
+                    mimeType = mimeType,
+                    expectedSha256 = expectedSha256,
+                    deleteStagedOnSuccess = deleteStagedOnSuccess,
+                )
+            )
+            call.resolve(JSObject.fromJSONObject(snapshot.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun downloadCancel(call: PluginCall) {
+        val downloadId = call.getString("downloadId").orEmpty()
+        val cancelled = downloadManager.cancelDownload(downloadId)
+        call.resolve(JSObject().put("cancelled", cancelled).put("downloadId", downloadId))
+    }
+
+    @PluginMethod
+    fun downloadList(call: PluginCall) {
+        runInBackground(call, "downloads.list") {
+            call.resolve(JSObject().put("downloads", downloadManager.listDownloadsJson()))
+        }
+    }
+
+    @PluginMethod
+    fun downloadClearFinished(call: PluginCall) {
+        val removed = downloadManager.clearFinished()
+        call.resolve(JSObject().put("removedCount", removed))
+    }
+
+    @PluginMethod
+    fun downloadStorageInfo(call: PluginCall) {
+        runInBackground(call, "downloads.storageInfo") {
+            call.resolve(JSObject.fromJSONObject(downloadManager.getStorageInfo().toJson()))
+        }
+    }
+
+    @PluginMethod
     fun butlerdCall(call: PluginCall) {
         val method = call.getString("method")?.trim().orEmpty()
         if (method.isEmpty()) {
@@ -1275,10 +1359,11 @@ class ItchNativeBridgePlugin : Plugin() {
     @PluginMethod
     fun resetOAuthSession(call: PluginCall) {
         runInBackground(call, "oauth.resetSession") {
-            oauthExchanger.cancelActiveExchange()
-            val snapshot = oauthSessionManager.resetSession()
+            val snapshot = sessionHost.performLogout()
             emitOAuthState(snapshot)
-            call.resolve(serializeOAuthStatus(snapshot))
+            val payload = serializeOAuthStatus(snapshot)
+            payload.put("authEpoch", sessionHost.currentAuthEpoch())
+            call.resolve(payload)
         }
     }
 

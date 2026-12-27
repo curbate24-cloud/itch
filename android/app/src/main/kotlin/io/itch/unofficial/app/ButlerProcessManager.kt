@@ -677,6 +677,29 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         return true
     }
 
+    /**
+     * Cancels all currently in-flight Butler JSON-RPC calls (e.g., on user logout)
+     * without shutting down the shared Butler daemon so subsequent sign-in stays fast.
+     */
+    fun cancelAllRequests(reason: String = "Cancelled on sign-out"): Int {
+        val mp = current ?: return 0
+        val entries = mp.pendingById.values.toList()
+        if (entries.isEmpty()) {
+            return 0
+        }
+        mp.pendingById.clear()
+        mp.pendingIdByClientId.clear()
+        entries.forEach { pending ->
+            pending.future.completeExceptionally(
+                ButlerException(
+                    CODE_CANCELLED,
+                    "Butler RPC \"${pending.method}\" was cancelled ($reason)."
+                )
+            )
+        }
+        return entries.size
+    }
+
     private fun ensureRunning(): ManagedProcess {
         synchronized(stateLock) {
             val existing = current

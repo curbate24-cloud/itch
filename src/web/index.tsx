@@ -36,6 +36,7 @@ import { ButlerUnavailableError } from "web/errors";
 import { androidBridge, isAndroidNative } from "web/native-bridge";
 import { configureNativeShell, hideNativeSplash } from "web/native-shell";
 import { saf } from "web/bridge";
+import "./android-mobile.css";
 
 declare const __APP_VERSION__: string;
 declare const __ANDROID_DEBUG_SAF__: boolean;

@@ -324,6 +324,47 @@ export interface OAuthCancelOptions {
   sessionId?: string;
 }
 
+export type DownloadPhase =
+  | "preparing"
+  | "staging"
+  | "verifying"
+  | "exporting"
+  | "completed"
+  | "cancelled"
+  | "failed";
+
+export interface AndroidDownloadSnapshot {
+  downloadId: string;
+  displayName: string;
+  phase: DownloadPhase;
+  bytesTransferred: number;
+  totalBytes: number;
+  progress: number;
+  bps: number;
+  sha256: string | null;
+  destinationUri: string | null;
+  partialCleanedUp: boolean | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+  updatedAtMs: number;
+}
+
+export interface AndroidStorageInfo {
+  availableBytes: number;
+  totalBytes: number;
+  stagingPath: string;
+}
+
+export interface DownloadExportToSafOptions {
+  downloadId: string;
+  stagedRelativePath: string;
+  treeUri: string;
+  destinationName: string;
+  mimeType?: string;
+  expectedSha256?: string;
+  deleteStagedOnSuccess?: boolean;
+}
+
 export interface NativeCapabilitiesMap {
   getPlatformInfo: NativeCapabilityStatus;
   sysinfoReport: NativeCapabilityStatus;
@@ -334,8 +375,10 @@ export interface NativeCapabilitiesMap {
   pathKind: NativeCapabilityStatus;
   butlerdCall: NativeCapabilityStatus;
   butlerLifecycle: NativeCapabilityStatus;
+  butlerCancelAll: NativeCapabilityStatus;
   safDirectory: NativeCapabilityStatus;
   safFileOperations: NativeCapabilityStatus;
+  androidDownloads: NativeCapabilityStatus;
   oauthLogin: NativeCapabilityStatus;
   getPathForFile: NativeCapabilityStatus;
   getGPUFeatureStatus: NativeCapabilityStatus;
@@ -378,6 +421,18 @@ interface ItchNativeBridgePlugin {
   butlerCancel(options: {
     requestId: string;
   }): Promise<{ cancelled: boolean; requestId: string }>;
+  butlerCancelAll(options?: {
+    reason?: string;
+  }): Promise<{ cancelledCount: number }>;
+  downloadExportToSaf(
+    options: DownloadExportToSafOptions
+  ): Promise<AndroidDownloadSnapshot>;
+  downloadCancel(options: {
+    downloadId: string;
+  }): Promise<{ cancelled: boolean; downloadId: string }>;
+  downloadList(): Promise<{ downloads: AndroidDownloadSnapshot[] }>;
+  downloadClearFinished(): Promise<{ removedCount: number }>;
+  downloadStorageInfo(): Promise<AndroidStorageInfo>;
   butlerdCall<T = unknown>(options: {
     method: string;
     params?: Record<string, unknown>;
@@ -399,6 +454,10 @@ interface ItchNativeBridgePlugin {
   addListener(
     eventName: "oauthStateChanged",
     listenerFunc: (status: OAuthStatus) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "downloadProgress",
+    listenerFunc: (snapshot: AndroidDownloadSnapshot) => void
   ): Promise<PluginListenerHandle>;
   getPathForFile(): Promise<never>;
   getGPUFeatureStatus(): Promise<never>;
@@ -818,6 +877,190 @@ export function createOAuthBridge(plugin: Partial<OAuthBridgePlugin>) {
 
 const oauthNative = createOAuthBridge(nativePlugin);
 
+const VALID_DOWNLOAD_PHASES = new Set<DownloadPhase>([
+  "preparing",
+  "staging",
+  "verifying",
+  "exporting",
+  "completed",
+  "cancelled",
+  "failed",
+]);
+
+/**
+ * Strictly allowlists fields from native download snapshot payloads so no
+ * unexpected field can propagate into Redux state or UI components.
+ */
+export function sanitizeAndroidDownloadSnapshot(
+  raw: unknown
+): AndroidDownloadSnapshot {
+  const obj =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const rawPhase = typeof obj.phase === "string" ? obj.phase : "failed";
+  const phase: DownloadPhase = VALID_DOWNLOAD_PHASES.has(
+    rawPhase as DownloadPhase
+  )
+    ? (rawPhase as DownloadPhase)
+    : "failed";
+  const finiteOrZero = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+  return {
+    downloadId: typeof obj.downloadId === "string" ? obj.downloadId : "",
+    displayName: typeof obj.displayName === "string" ? obj.displayName : "",
+    phase,
+    bytesTransferred: finiteOrZero(obj.bytesTransferred),
+    totalBytes: finiteOrZero(obj.totalBytes),
+    progress: Math.min(1, finiteOrZero(obj.progress)),
+    bps: finiteOrZero(obj.bps),
+    sha256: typeof obj.sha256 === "string" ? obj.sha256 : null,
+    destinationUri:
+      typeof obj.destinationUri === "string" ? obj.destinationUri : null,
+    partialCleanedUp:
+      typeof obj.partialCleanedUp === "boolean" ? obj.partialCleanedUp : null,
+    errorCode: typeof obj.errorCode === "string" ? obj.errorCode : null,
+    errorMessage:
+      typeof obj.errorMessage === "string" ? obj.errorMessage : null,
+    updatedAtMs: finiteOrZero(obj.updatedAtMs),
+  };
+}
+
+function sanitizeAndroidStorageInfo(raw: unknown): AndroidStorageInfo {
+  const obj =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const finiteOrZero = (v: unknown) =>
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0;
+  return {
+    availableBytes: finiteOrZero(obj.availableBytes),
+    totalBytes: finiteOrZero(obj.totalBytes),
+    stagingPath: typeof obj.stagingPath === "string" ? obj.stagingPath : "",
+  };
+}
+
+type DownloadsBridgePlugin = Pick<
+  ItchNativeBridgePlugin,
+  | "downloadExportToSaf"
+  | "downloadCancel"
+  | "downloadList"
+  | "downloadClearFinished"
+  | "downloadStorageInfo"
+  | "addListener"
+>;
+
+/**
+ * Pure wrapper factory for Phase 3H native two-stage Android downloads.
+ * Exported for deterministic unit testing against the real forwarding logic.
+ */
+export function createDownloadsBridge(plugin: Partial<DownloadsBridgePlugin>) {
+  return {
+    exportToSaf: async (
+      options: DownloadExportToSafOptions
+    ): Promise<AndroidDownloadSnapshot> => {
+      if (typeof plugin.downloadExportToSaf !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "downloads.exportToSaf",
+          'Native plugin method for "downloads.exportToSaf" is not available.'
+        );
+      }
+      const payload: DownloadExportToSafOptions = {
+        downloadId: options.downloadId,
+        stagedRelativePath: options.stagedRelativePath,
+        treeUri: options.treeUri,
+        destinationName: options.destinationName,
+      };
+      if (options.mimeType !== undefined) {
+        payload.mimeType = options.mimeType;
+      }
+      if (options.expectedSha256 !== undefined) {
+        payload.expectedSha256 = options.expectedSha256;
+      }
+      if (options.deleteStagedOnSuccess !== undefined) {
+        payload.deleteStagedOnSuccess = Boolean(options.deleteStagedOnSuccess);
+      }
+      const raw = await callNative("downloads.exportToSaf", () =>
+        plugin.downloadExportToSaf!(payload)
+      );
+      return sanitizeAndroidDownloadSnapshot(raw);
+    },
+
+    cancel: async (
+      downloadId: string
+    ): Promise<{ cancelled: boolean; downloadId: string }> => {
+      if (typeof plugin.downloadCancel !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "downloads.cancel",
+          'Native plugin method for "downloads.cancel" is not available.'
+        );
+      }
+      return callNative("downloads.cancel", () =>
+        plugin.downloadCancel!({ downloadId })
+      );
+    },
+
+    list: async (): Promise<AndroidDownloadSnapshot[]> => {
+      if (typeof plugin.downloadList !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "downloads.list",
+          'Native plugin method for "downloads.list" is not available.'
+        );
+      }
+      const raw = await callNative("downloads.list", () =>
+        plugin.downloadList!()
+      );
+      const list = Array.isArray(raw?.downloads) ? raw.downloads : [];
+      return list.map(sanitizeAndroidDownloadSnapshot);
+    },
+
+    clearFinished: async (): Promise<{ removedCount: number }> => {
+      if (typeof plugin.downloadClearFinished !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "downloads.clearFinished",
+          'Native plugin method for "downloads.clearFinished" is not available.'
+        );
+      }
+      return callNative("downloads.clearFinished", () =>
+        plugin.downloadClearFinished!()
+      );
+    },
+
+    storageInfo: async (): Promise<AndroidStorageInfo> => {
+      if (typeof plugin.downloadStorageInfo !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "downloads.storageInfo",
+          'Native plugin method for "downloads.storageInfo" is not available.'
+        );
+      }
+      const raw = await callNative("downloads.storageInfo", () =>
+        plugin.downloadStorageInfo!()
+      );
+      return sanitizeAndroidStorageInfo(raw);
+    },
+
+    addProgressListener: (
+      listener: (snapshot: AndroidDownloadSnapshot) => void
+    ): Promise<PluginListenerHandle> => {
+      if (typeof plugin.addListener !== "function") {
+        return Promise.reject(
+          new NativeBridgeError(
+            "NOT_IMPLEMENTED",
+            "downloads.progressListener",
+            'Native plugin listener for "downloadProgress" is not available.'
+          )
+        );
+      }
+      return plugin.addListener("downloadProgress", (raw) => {
+        listener(sanitizeAndroidDownloadSnapshot(raw));
+      });
+    },
+  };
+}
+
+const downloadsNative = createDownloadsBridge(nativePlugin);
+
 export const androidBridge = {
   getCapabilities: () =>
     callNative("bridge.getCapabilities", () => nativePlugin.getCapabilities()),
@@ -909,6 +1152,18 @@ export const androidBridge = {
     callNative("butler.cancel", () =>
       nativePlugin.butlerCancel({ requestId })
     ),
+
+  butlerCancelAll: (reason?: string) =>
+    callNative("butler.cancelAll", () =>
+      nativePlugin.butlerCancelAll(reason !== undefined ? { reason } : undefined)
+    ),
+
+  exportDownloadToSaf: downloadsNative.exportToSaf,
+  cancelAndroidDownload: downloadsNative.cancel,
+  listAndroidDownloads: downloadsNative.list,
+  clearFinishedAndroidDownloads: downloadsNative.clearFinished,
+  getDownloadStorageInfo: downloadsNative.storageInfo,
+  addDownloadProgressListener: downloadsNative.addProgressListener,
 
   butlerdCall: async <T = any>(
     method: string,

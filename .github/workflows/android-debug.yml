@@ -5,6 +5,12 @@ on:
     branches: ["main", "master"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      run_emulator_tests:
+        description: "Run instrumentation tests on an ARM64 Linux runner emulator (optional, slower)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -47,13 +53,22 @@ jobs:
       - name: Install JavaScript dependencies (frozen bun.lock)
         run: bun install --frozen-lockfile
 
-      - name: Type-check standalone web renderer and run JS/TS unit tests
+      - name: Type-check standalone web renderer and run JS/TS unit tests (with JUnit XML)
         run: |
+          set -euo pipefail
+          mkdir -p ts-test-results
           bun run ts-check:web
-          bun run test
+          bun run test -- --test-reporter=spec --test-reporter=junit --test-reporter-destination=stdout --test-reporter-destination=ts-test-results/junit.xml
+
+      - name: Build and audit production web bundle (verifies debug hooks stripped)
+        run: |
+          set -euo pipefail
+          bun run compile:web
+          bun run check:web -- --prod
 
       - name: Build web renderer (Android debug), audit bundle, and sync Capacitor Android
         run: |
+          set -euo pipefail
           bun run compile:web:android-debug
           bun run check:web
           bunx cap sync android
@@ -75,11 +90,11 @@ jobs:
       - name: Setup Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare Gradle wrapper and Phase 3G.5 output directories
+      - name: Prepare Gradle wrapper and Phase 3H output directories
         working-directory: android
         run: |
           chmod +x gradlew
-          mkdir -p oauth-phase-3g5-logs oauth-phase-3g5-apks
+          mkdir -p oauth-phase-3h-logs oauth-phase-3h-apks
 
       - name: Compile debug Kotlin sources (OAuth disabled by default)
         id: compile_kotlin
@@ -87,7 +102,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugKotlin --no-daemon 2>&1 | tee oauth-phase-3g5-logs/01-compileDebugKotlin.log
+          ./gradlew :app:compileDebugKotlin --no-daemon 2>&1 | tee oauth-phase-3h-logs/01-compileDebugKotlin.log
 
       - name: Verify release BuildConfig cannot enable live OAuth even with opt-in property
         id: verify_release_disabled
@@ -96,9 +111,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:generateReleaseBuildConfig -PenableLiveOAuthDebug=true --no-daemon 2>&1 | tee oauth-phase-3g5-logs/02-generateReleaseBuildConfig.log
+          ./gradlew :app:generateReleaseBuildConfig -PenableLiveOAuthDebug=true --no-daemon 2>&1 | tee oauth-phase-3h-logs/02-generateReleaseBuildConfig.log
           BC="app/build/generated/source/buildConfig/release/io/itch/unofficial/app/BuildConfig.java"
-          cat "$BC" | tee -a oauth-phase-3g5-logs/02-generateReleaseBuildConfig.log
+          cat "$BC" | tee -a oauth-phase-3h-logs/02-generateReleaseBuildConfig.log
           grep -Eq 'public static final boolean ENABLE_LIVE_OAUTH = false;' "$BC"
           grep -Eq 'public static final boolean DEBUG = false;' "$BC"
 
@@ -109,21 +124,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugUnitTestKotlin --no-daemon 2>&1 | tee oauth-phase-3g5-logs/03-compileDebugUnitTestKotlin.log
+          ./gradlew :app:compileDebugUnitTestKotlin --no-daemon 2>&1 | tee oauth-phase-3h-logs/03-compileDebugUnitTestKotlin.log
 
-      - name: Run all debug JVM unit tests (fake OAuth exchanges only)
+      - name: Run all debug JVM unit tests (OAuth, Butler, downloads, session lifecycle)
         id: unit_tests
         if: ${{ !cancelled() && steps.compile_unit_tests.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:testDebugUnitTest --no-daemon 2>&1 | tee oauth-phase-3g5-logs/04-testDebugUnitTest.log
+          ./gradlew :app:testDebugUnitTest --no-daemon 2>&1 | tee oauth-phase-3h-logs/04-testDebugUnitTest.log
 
-      # Note: Emulator instrumentation tests (connectedDebugAndroidTest) are NOT executed in this
-      # workflow because no reliable KVM/emulator runner configuration is verified here.
-      # OAuthEncryptedStoreTest and OAuthCallbackLifecycleTest are compiled and packaged into
-      # app-debug-androidTest.apk for physical-device or emulator execution.
+      # Note: `android/app/build.gradle` sets `abiFilters "arm64-v8a"` because bundled `libbutler.so`
+      # is ARM64-only. Standard `ubuntu-latest` (x86_64) runners cannot run `arm64-v8a`-only APKs
+      # (`INSTALL_FAILED_NO_MATCHING_ABIS`). Instrumentation tests are always compiled and packaged
+      # into `app-debug-androidTest.apk`, and can optionally be run via the `android-emulator-tests`
+      # job below on an ARM64 runner (`workflow_dispatch` -> `run_emulator_tests: true`).
       - name: Compile debug androidTest Kotlin sources (compilation only)
         id: compile_android_test
         if: ${{ !cancelled() && steps.compile_kotlin.outcome == 'success' }}
@@ -131,7 +147,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon 2>&1 | tee oauth-phase-3g5-logs/05-compileDebugAndroidTestKotlin.log
+          ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon 2>&1 | tee oauth-phase-3h-logs/05-compileDebugAndroidTestKotlin.log
 
       - name: Run Android Lint (debug)
         id: lint_debug
@@ -140,7 +156,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:lintDebug --no-daemon 2>&1 | tee oauth-phase-3g5-logs/06-lintDebug.log
+          ./gradlew :app:lintDebug --no-daemon 2>&1 | tee oauth-phase-3h-logs/06-lintDebug.log
 
       - name: Build normal debug APK (OAuth disabled) and androidTest APK
         id: assemble_disabled
@@ -149,11 +165,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3g5-logs/07-assembleDebug-oauth-disabled.log
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3h-logs/07-assembleDebug-oauth-disabled.log
           BC="app/build/generated/source/buildConfig/debug/io/itch/unofficial/app/BuildConfig.java"
           grep -Eq 'public static final boolean ENABLE_LIVE_OAUTH = false;' "$BC"
-          cp app/build/outputs/apk/debug/app-debug.apk oauth-phase-3g5-apks/itch-android-debug-oauth-disabled.apk
-          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk oauth-phase-3g5-apks/app-debug-androidTest.apk
+          cp app/build/outputs/apk/debug/app-debug.apk oauth-phase-3h-apks/itch-android-debug-oauth-disabled.apk
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk oauth-phase-3h-apks/app-debug-androidTest.apk
 
       - name: Build OAuth-enabled debug APK (explicit opt-in -PenableLiveOAuthDebug=true)
         id: assemble_enabled
@@ -162,22 +178,70 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:assembleDebug -PenableLiveOAuthDebug=true -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3g5-logs/08-assembleDebug-oauth-enabled.log
+          ./gradlew :app:assembleDebug -PenableLiveOAuthDebug=true -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3h-logs/08-assembleDebug-oauth-enabled.log
           BC="app/build/generated/source/buildConfig/debug/io/itch/unofficial/app/BuildConfig.java"
           grep -Eq 'public static final boolean ENABLE_LIVE_OAUTH = true;' "$BC"
-          cp app/build/outputs/apk/debug/app-debug.apk oauth-phase-3g5-apks/itch-android-debug-oauth-enabled.apk
-          ls -la oauth-phase-3g5-apks | tee oauth-phase-3g5-logs/09-apk-checksums.log
-          sha256sum oauth-phase-3g5-apks/*.apk | tee -a oauth-phase-3g5-logs/09-apk-checksums.log
+          cp app/build/outputs/apk/debug/app-debug.apk oauth-phase-3h-apks/itch-android-debug-oauth-enabled.apk
+          ls -la oauth-phase-3h-apks | tee oauth-phase-3h-logs/09-apk-checksums.log
+          sha256sum oauth-phase-3h-apks/*.apk | tee -a oauth-phase-3h-logs/09-apk-checksums.log
 
-      - name: Upload Phase 3G.5 APKs, JUnit XML, lint reports, and Gradle logs
+      - name: Upload Phase 3H APKs, JUnit XML, lint reports, and Gradle logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: itch-android-oauth-phase-3g5
+          name: itch-android-phase-3h
           path: |
-            android/oauth-phase-3g5-apks/**
+            android/oauth-phase-3h-apks/**
             android/app/build/test-results/testDebugUnitTest/**
             android/app/build/reports/tests/testDebugUnitTest/**
             android/app/build/reports/lint-results-debug.*
-            android/oauth-phase-3g5-logs/**
+            android/oauth-phase-3h-logs/**
+            ts-test-results/**
+          if-no-files-found: warn
+
+  android-emulator-tests:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_emulator_tests == true }}
+    needs: build-android-debug
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Phase 3H APKs
+        uses: actions/download-artifact@v4
+        with:
+          name: itch-android-phase-3h
+          path: /tmp/phase-3h-artifact
+
+      - name: Setup Android SDK (API 36)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36"
+
+      - name: Enable KVM group permissions when available
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
+
+      - name: Run ARM64 instrumentation tests on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: arm64-v8a
+          profile: Nexus 6
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            mkdir -p android-test-results
+            adb install -r /tmp/phase-3h-artifact/android/oauth-phase-3h-apks/itch-android-debug-oauth-disabled.apk
+            adb install -r /tmp/phase-3h-artifact/android/oauth-phase-3h-apks/app-debug-androidTest.apk
+            adb shell am instrument -w -r io.itch.unofficial.app.test/androidx.test.runner.AndroidJUnitRunner | tee android-test-results/instrument.log
+
+      - name: Upload ARM64 emulator instrumentation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: itch-android-phase-3h-emulator
+          path: android-test-results/**
           if-no-files-found: warn

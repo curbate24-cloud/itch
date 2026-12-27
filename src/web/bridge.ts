@@ -11,6 +11,10 @@ import {
 import {
   androidBridge,
   isAndroidNative,
+  type AndroidDownloadSnapshot,
+  type AndroidStorageInfo,
+  type DownloadExportToSafOptions,
+  type DownloadPhase,
   type OAuthCancelOptions,
   type OAuthPhase,
   type OAuthProfile,
@@ -45,6 +49,10 @@ import * as nodeUrl from "./node-shims/url";
 import * as qs from "./node-shims/querystring";
 
 export type {
+  AndroidDownloadSnapshot,
+  AndroidStorageInfo,
+  DownloadExportToSafOptions,
+  DownloadPhase,
   OAuthCancelOptions,
   OAuthPhase,
   OAuthProfile,
@@ -471,6 +479,76 @@ export const oauth = {
       new UnsupportedInBrowserError(
         "oauth.stateListener",
         "requires native Android OAuth PKCE session bridge"
+      )
+    );
+  },
+};
+
+export const downloads = {
+  exportToSaf: async (
+    options: DownloadExportToSafOptions
+  ): Promise<AndroidDownloadSnapshot> => {
+    if (isAndroidNative()) {
+      return androidBridge.exportDownloadToSaf(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "downloads.exportToSaf",
+      "requires native Android staging-to-SAF download bridge"
+    );
+  },
+
+  cancel: async (
+    downloadId: string
+  ): Promise<{ cancelled: boolean; downloadId: string }> => {
+    if (isAndroidNative()) {
+      return androidBridge.cancelAndroidDownload(downloadId);
+    }
+    throw new UnsupportedInBrowserError(
+      "downloads.cancel",
+      "requires native Android staging-to-SAF download bridge"
+    );
+  },
+
+  list: async (): Promise<AndroidDownloadSnapshot[]> => {
+    if (isAndroidNative()) {
+      return androidBridge.listAndroidDownloads();
+    }
+    throw new UnsupportedInBrowserError(
+      "downloads.list",
+      "requires native Android staging-to-SAF download bridge"
+    );
+  },
+
+  clearFinished: async (): Promise<{ removedCount: number }> => {
+    if (isAndroidNative()) {
+      return androidBridge.clearFinishedAndroidDownloads();
+    }
+    throw new UnsupportedInBrowserError(
+      "downloads.clearFinished",
+      "requires native Android staging-to-SAF download bridge"
+    );
+  },
+
+  storageInfo: async (): Promise<AndroidStorageInfo> => {
+    if (isAndroidNative()) {
+      return androidBridge.getDownloadStorageInfo();
+    }
+    throw new UnsupportedInBrowserError(
+      "downloads.storageInfo",
+      "requires native Android storage probe"
+    );
+  },
+
+  addProgressListener: (
+    listener: (snapshot: AndroidDownloadSnapshot) => void
+  ) => {
+    if (isAndroidNative()) {
+      return androidBridge.addDownloadProgressListener(listener);
+    }
+    return Promise.reject(
+      new UnsupportedInBrowserError(
+        "downloads.progressListener",
+        "requires native Android staging-to-SAF download bridge"
       )
     );
   },
