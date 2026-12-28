@@ -598,3 +598,348 @@ body,
   overflow: auto;
   -webkit-overflow-scrolling: touch;
 }
+
+/* Collapsible secondary sections (installed files / SAF export history) */
+.android-collapsible-toggle {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 2px;
+  border: none;
+  background: transparent;
+  color: var(--base-text, #f4f4f4);
+  font-size: 14px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.android-collapsible-toggle.compact {
+  min-height: 36px;
+  font-size: 13px;
+  color: var(--secondary-text, #d0d0d0);
+}
+
+.android-collapsible-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.android-secondary-exports {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding-top: 6px;
+}
+
+/* Desktop-style Install Confirmation Dialog (matches official PlanInstall) */
+.android-install-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 250;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  padding-top: max(16px, env(safe-area-inset-top, 0px));
+  padding-bottom: max(16px, env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
+}
+
+.android-install-backdrop {
+  position: fixed;
+  inset: 0;
+  border: none;
+  padding: 0;
+  margin: 0;
+  background: rgba(0, 0, 0, 0.72);
+  cursor: pointer;
+}
+
+.android-install-modal {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 560px;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  background: #242424;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.75);
+  color: var(--base-text, #f4f4f4);
+  overflow: hidden;
+}
+
+.android-install-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  background: #1d1d1d;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.android-install-modal-title {
+  font-size: 16px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.android-install-close-btn {
+  min-width: 36px;
+  min-height: 36px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--secondary-text, #cfcfcf);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.android-install-close-btn:hover,
+.android-install-close-btn:active {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+}
+
+.android-install-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.android-install-hero {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 12px;
+  border-radius: 6px;
+  background: #1a1a1a;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.android-install-cover {
+  width: 140px;
+  flex: 0 0 auto;
+}
+
+.android-install-hero-meta {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.android-install-game-name {
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.android-install-short-text {
+  font-size: 13px;
+  color: var(--secondary-text, #c4c4c4);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.android-install-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.android-install-label {
+  flex: 0 0 116px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--base-text, #f0f0f0);
+}
+
+.android-install-control {
+  position: relative;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.android-install-dropdown-btn {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #171717;
+  color: var(--base-text, #f4f4f4);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.android-install-dropdown-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.android-install-dropdown-menu {
+  margin-top: 4px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: #161616;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.android-install-section-label {
+  padding: 8px 12px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--secondary-text, #9e9e9e);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  margin-top: 2px;
+}
+
+.android-install-option {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  color: var(--base-text, #f4f4f4);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.android-install-option:hover,
+.android-install-option:active {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.android-install-option.active {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.android-install-option.add-location {
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  color: #f4f4f4;
+  font-weight: 700;
+}
+
+.android-install-option-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.android-install-warning {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: rgba(255, 211, 122, 0.08);
+  border: 1px solid rgba(255, 211, 122, 0.28);
+  color: #ffd37a;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.android-install-space-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.android-install-space-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.android-install-space-label {
+  flex: 0 0 140px;
+  color: var(--secondary-text, #d0d0d0);
+  font-weight: 600;
+}
+
+.android-install-space-val {
+  font-weight: 700;
+  color: var(--base-text, #f4f4f4);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.android-install-space-val.ok {
+  color: #8ee58e;
+}
+
+.android-install-space-val.low {
+  color: #ff8080;
+}
+
+.android-install-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  background: #1d1d1d;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.android-install-modal-footer button {
+  min-height: 44px;
+  min-width: 96px;
+}
+
+@media (max-width: 520px) {
+  .android-install-modal {
+    max-height: 94vh;
+  }
+  .android-install-cover {
+    width: 96px;
+  }
+  .android-install-label {
+    flex: 1 1 100%;
+  }
+}

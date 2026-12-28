@@ -73,6 +73,18 @@ export interface ButlerRpcResponse<T = unknown> {
   result: T;
 }
 
+export interface LaunchHtmlGameOptions {
+  gameId: number;
+  title: string;
+  relativeSubdir: string;
+  entryPath: string;
+}
+
+export interface LaunchHtmlGameResult {
+  launched: boolean;
+  entryPath: string;
+}
+
 export type SafSelectionStatus =
   | "selected"
   | "cancelled"
@@ -456,6 +468,7 @@ interface ItchNativeBridgePlugin {
     requestId?: string;
     timeoutMs?: number;
   }): Promise<ButlerRpcResponse<T>>;
+  launchHtmlGame(options: LaunchHtmlGameOptions): Promise<LaunchHtmlGameResult>;
   startOAuthLogin(options?: OAuthStartOptions): Promise<OAuthStartResponse>;
   cancelOAuthLogin(options?: OAuthCancelOptions): Promise<OAuthStatus>;
   resetOAuthSession(): Promise<OAuthStatus>;
@@ -1267,6 +1280,16 @@ export const androidBridge = {
     listener: (status: ButlerStatus) => void
   ): Promise<PluginListenerHandle> =>
     nativePlugin.addListener("butlerStateChanged", listener),
+
+  launchHtmlGame: (options: LaunchHtmlGameOptions): Promise<LaunchHtmlGameResult> =>
+    callNative("htmlGame.launch", () =>
+      nativePlugin.launchHtmlGame({
+        gameId: options.gameId,
+        title: options.title,
+        relativeSubdir: options.relativeSubdir,
+        entryPath: options.entryPath,
+      })
+    ),
 
   startOAuthLogin: oauthNative.startLogin,
   cancelOAuthLogin: oauthNative.cancelLogin,

@@ -14,6 +14,8 @@ import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
 import io.itch.unofficial.app.downloads.AndroidDownloadManager
+import io.itch.unofficial.app.game.HtmlGameActivity
+import io.itch.unofficial.app.game.HtmlGameSecurity
 import io.itch.unofficial.app.oauth.ButlerOAuthRpcExchanger
 import io.itch.unofficial.app.oauth.OAuthCallbackRouter
 import io.itch.unofficial.app.oauth.OAuthConfigurationException
@@ -457,6 +459,7 @@ class ItchNativeBridgePlugin : Plugin() {
             put("safDirectory", "implemented")
             put("safFileOperations", "implemented")
             put("androidDownloads", "implemented")
+            put("htmlGameRunner", "implemented")
             put("oauthLogin", "implemented")
             put("getPathForFile", "unsupported")
             put("getGPUFeatureStatus", "unsupported")
@@ -1217,8 +1220,8 @@ class ItchNativeBridgePlugin : Plugin() {
         }
         val params = call.getObject("params") ?: JSObject()
         val requestId = call.getString("requestId")?.trim()?.takeIf { it.isNotEmpty() }
-        val timeoutMs = call.getInt("timeoutMs")?.toLong()
-            ?: ButlerProcessManager.DEFAULT_RPC_TIMEOUT_MS
+        val requestedTimeoutMs: Long? = call.getDouble("timeoutMs")?.toLong()
+            ?: call.getInt("timeoutMs")?.toLong()
         val capability = "butlerd.$method"
 
         runInBackground(call, capability) {
@@ -1227,7 +1230,7 @@ class ItchNativeBridgePlugin : Plugin() {
                     method = method,
                     params = params,
                     clientRequestId = requestId,
-                    timeoutMs = timeoutMs,
+                    timeoutMs = requestedTimeoutMs,
                 )
                 val payload = JSObject().apply {
                     put("id", outcome.id)
@@ -1242,6 +1245,72 @@ class ItchNativeBridgePlugin : Plugin() {
                 call.resolve(payload)
             } catch (ex: ButlerProcessManager.ButlerException) {
                 rejectButlerException(call, capability, ex)
+            }
+        }
+    }
+
+    @PluginMethod
+    fun launchHtmlGame(call: PluginCall) {
+        val title = call.getString("title")?.trim().takeIf { !it.isNullOrEmpty() } ?: "HTML5 Game"
+        val relativeSubdir = call.getString("relativeSubdir")?.trim().orEmpty()
+        val entryPath = call.getString("entryPath")?.trim().orEmpty()
+        val gameId = call.getDouble("gameId")?.toLong() ?: call.getInt("gameId")?.toLong() ?: 0L
+
+        val installsRoot = AndroidDownloadManager.installsDir(context.applicationContext)
+        val resolvedRoot = HtmlGameSecurity.resolveGameInstallRoot(installsRoot, relativeSubdir)
+        if (resolvedRoot == null) {
+            rejectTyped(
+                call,
+                CODE_INVALID_ARGUMENT,
+                "htmlGame.launch",
+                "Invalid or missing installed game folder."
+            )
+            return
+        }
+        val resolvedEntry = HtmlGameSecurity.resolveEntryFile(resolvedRoot, entryPath)
+        if (resolvedEntry == null) {
+            rejectTyped(
+                call,
+                CODE_INVALID_ARGUMENT,
+                "htmlGame.launch",
+                "No valid HTML entry file found for this installed game."
+            )
+            return
+        }
+
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            rejectTyped(
+                call,
+                CODE_NO_HANDLER,
+                "htmlGame.launch",
+                "No active Android activity available to launch HTML5 game."
+            )
+            return
+        }
+
+        val launchIntent = HtmlGameActivity.createIntent(
+            context = currentActivity,
+            title = title,
+            relativeSubdir = relativeSubdir,
+            entryPath = entryPath,
+            gameId = gameId,
+        )
+        currentActivity.runOnUiThread {
+            try {
+                currentActivity.startActivity(launchIntent)
+                call.resolve(
+                    JSObject()
+                        .put("launched", true)
+                        .put("entryPath", entryPath)
+                )
+            } catch (ex: Exception) {
+                rejectTyped(
+                    call,
+                    CODE_NO_HANDLER,
+                    "htmlGame.launch",
+                    ex.message ?: "Failed to launch HTML5 game viewer."
+                )
             }
         }
     }

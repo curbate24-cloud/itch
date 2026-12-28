@@ -182,11 +182,11 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         const val CODE_RPC_ERROR = "BUTLER_RPC_ERROR"
         const val CODE_INVALID_REQUEST = "IO_ERROR"
 
-        const val DEFAULT_RPC_TIMEOUT_MS = 30_000L
+        const val DEFAULT_RPC_TIMEOUT_MS = ButlerRpcTimeoutPolicy.DEFAULT_TIMEOUT_MS
         const val DEFAULT_STARTUP_TIMEOUT_MS = 15_000L
         const val DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000L
-        const val MIN_RPC_TIMEOUT_MS = 100L
-        const val MAX_RPC_TIMEOUT_MS = 300_000L
+        const val MIN_RPC_TIMEOUT_MS = ButlerRpcTimeoutPolicy.MIN_TIMEOUT_MS
+        const val MAX_RPC_TIMEOUT_MS = ButlerRpcTimeoutPolicy.DEFAULT_MAX_TIMEOUT_MS
         private const val MAX_STDERR_LINES = 100
 
         @Volatile
@@ -653,15 +653,15 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         method: String,
         params: JSONObject = JSONObject(),
         clientRequestId: String? = null,
-        timeoutMs: Long = DEFAULT_RPC_TIMEOUT_MS,
+        timeoutMs: Long? = null,
     ): RpcCallResult {
         val trimmedMethod = method.trim()
         if (trimmedMethod.isEmpty()) {
             throw ButlerException(CODE_INVALID_REQUEST, "Butler RPC method name cannot be empty.")
         }
-        val clampedTimeout = timeoutMs.coerceIn(MIN_RPC_TIMEOUT_MS, MAX_RPC_TIMEOUT_MS)
+        val effectiveTimeout = ButlerRpcTimeoutPolicy.resolveTimeoutMs(trimmedMethod, timeoutMs)
         val managed = ensureRunning()
-        return callInternal(managed, trimmedMethod, params, clientRequestId, clampedTimeout)
+        return callInternal(managed, trimmedMethod, params, clientRequestId, effectiveTimeout)
     }
 
     fun cancelRequest(clientRequestId: String): Boolean {
@@ -767,9 +767,13 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         } catch (t: Throwable) {
             removePending(managed, pending)
             val exit = managed.safeExitCode()
+            val diag = ButlerRpcTimeoutPolicy.redactForLog(
+                "Failed writing \"$method\" to Butler stdin (exitCode=$exit, stderrTail=${managed.stderrSnapshot()})."
+            )
+            Log.w(TAG, diag, t)
             throw ButlerException(
                 CODE_UNAVAILABLE,
-                "Failed writing \"$method\" to Butler stdin (exitCode=$exit, stderrTail=${managed.stderrSnapshot()}).",
+                "Failed sending \"$method\" to the background service (it may be restarting).",
                 cause = t,
             )
         }
@@ -779,10 +783,14 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pending.startedAtNs)
             RpcCallResult(id = id, method = method, result = result, elapsedMs = elapsedMs)
         } catch (_: TimeoutException) {
-            throw ButlerException(
-                CODE_TIMEOUT,
+            val diag = ButlerRpcTimeoutPolicy.redactForLog(
                 "Butler RPC \"$method\" timed out after ${timeoutMs}ms " +
                     "(pid=${managed.pid}, exitCode=${managed.safeExitCode()}, stderrTail=${managed.stderrSnapshot()})."
+            )
+            Log.w(TAG, diag)
+            throw ButlerException(
+                CODE_TIMEOUT,
+                ButlerRpcTimeoutPolicy.formatTimeoutMessage(method, timeoutMs)
             )
         } catch (_: CancellationException) {
             throw ButlerException(

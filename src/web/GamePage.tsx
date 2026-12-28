@@ -26,30 +26,31 @@ import { useAppDispatch, useAppSelector } from "renderer/hooks/redux";
 import { useTab } from "renderer/hooks/useTab";
 import Page from "renderer/pages/common/Page";
 import { MeatProps } from "renderer/scenes/HubScene/Meats/types";
+import AndroidInstallDialog from "web/AndroidInstallDialog";
 import {
   butlerd,
   downloads,
+  htmlGame,
   type AndroidDownloadSnapshot,
   type AndroidInstalledFile,
   type AndroidStorageInfo,
 } from "web/bridge";
+import {
+  classifyUploadForAndroid,
+  formatUploadPlatformTags,
+  isHtmlUpload,
+  resolveHtmlEntryPoint,
+} from "web/html-game";
 import { isAndroidNative } from "web/native-bridge";
+import { sanitizeUserErrorMessage } from "web/reactors/downloads";
 import {
   addSafLocation,
-  getDefaultSafLocation,
+  listSafLocations,
   type SafLocationEntry,
 } from "web/saf-locations";
 import { getAuthEpoch, isEpochCurrent } from "web/session-lifecycle";
 
-export function formatUploadPlatformTags(upload: Upload): string[] {
-  const tags: string[] = [];
-  if (upload.filename?.toLowerCase().endsWith(".apk")) tags.push("APK");
-  if (upload.platforms?.windows) tags.push("Windows");
-  if (upload.platforms?.linux) tags.push("Linux");
-  if (upload.platforms?.osx) tags.push("macOS");
-  if (tags.length === 0) tags.push("Other");
-  return tags;
-}
+export { formatUploadPlatformTags };
 
 export function getRelativeInstallSubdir(
   installFolder: string | undefined,
@@ -89,15 +90,23 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
   const [game, setGame] = useState<Game | null>(null);
   const [uploads, setUploads] = useState<Upload[]>([]);
   const [incompatibleUploads, setIncompatibleUploads] = useState<Upload[]>([]);
-  const [selectedUploadId, setSelectedUploadId] = useState<number | undefined>(
-    undefined
+  const [installedCaveDetail, setInstalledCaveDetail] = useState<Cave | null>(
+    null
   );
+  const [installSubdir, setInstallSubdir] = useState<string | null>(null);
+
+  const [installDialogOpen, setInstallDialogOpen] = useState(false);
+  const [confirmUninstallOpen, setConfirmUninstallOpen] = useState(false);
+  const [secondaryFilesOpen, setSecondaryFilesOpen] = useState(false);
   const [queueBusy, setQueueBusy] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+  const [launching, setLaunching] = useState(false);
 
   const [storageInfo, setStorageInfo] = useState<AndroidStorageInfo | null>(
     null
   );
-  const [safFolder, setSafFolder] = useState<SafLocationEntry | null>(null);
+  const [safLocations, setSafLocations] = useState<SafLocationEntry[]>([]);
+  const [selectedSafUri, setSelectedSafUri] = useState<string | null>(null);
   const [installedFiles, setInstalledFiles] = useState<AndroidInstalledFile[]>(
     []
   );
@@ -134,6 +143,23 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
     installedCave ? rs.gameUpdates.updates[installedCave.id] : undefined
   );
 
+  const activeSafFolder = useMemo(() => {
+    if (selectedSafUri) {
+      return safLocations.find((loc) => loc.uri === selectedSafUri) ?? null;
+    }
+    return safLocations.find((loc) => loc.isDefault) ?? safLocations[0] ?? null;
+  }, [safLocations, selectedSafUri]);
+
+  const refreshSafLocations = useCallback(async () => {
+    try {
+      const list = await listSafLocations();
+      setSafLocations(list);
+      return list;
+    } catch {
+      return [] as SafLocationEntry[];
+    }
+  }, []);
+
   const refreshInstalledFiles = useCallback(
     async (cave: CaveSummary, storageHint?: AndroidStorageInfo | null) => {
       setLoadingFiles(true);
@@ -150,10 +176,13 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
         if (!storageHint) {
           setStorageInfo(storage);
         }
+        const detail = caveRes?.cave ?? null;
+        setInstalledCaveDetail(detail);
         const subdir = getRelativeInstallSubdir(
-          caveRes?.cave?.installInfo?.installFolder,
+          detail?.installInfo?.installFolder,
           storage.installsPath
         );
+        setInstallSubdir(subdir);
         if (!subdir) {
           setInstalledFiles([]);
           setExportError(
@@ -171,7 +200,9 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
         }
         setInstalledFiles(listed.files);
       } catch (err: any) {
-        setExportError(err?.message || "Failed reading installed files.");
+        setExportError(
+          sanitizeUserErrorMessage(err, "Failed reading installed files.")
+        );
       } finally {
         setLoadingFiles(false);
       }
@@ -186,6 +217,7 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
     async function load() {
       setLoading(true);
       setError(null);
+      setLaunchError(null);
       if (!isAndroidNative()) {
         setError(
           new Error(
@@ -197,18 +229,16 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
       }
 
       try {
-        const [gameRes, storageRes, defaultSaf] = await Promise.all([
+        const [gameRes, storageRes, safList] = await Promise.all([
           butlerd.rcall(store, console as any, "Fetch.Game", { gameId }),
           downloads.storageInfo().catch(() => null),
-          getDefaultSafLocation().catch(() => null),
+          listSafLocations().catch(() => [] as SafLocationEntry[]),
         ]);
         if (cancelled || !isEpochCurrent(epoch)) return;
         if (storageRes) {
           setStorageInfo(storageRes);
         }
-        if (defaultSaf) {
-          setSafFolder(defaultSaf);
-        }
+        setSafLocations(safList);
 
         const loadedGame = gameRes?.game as Game | undefined;
         if (!loadedGame) {
@@ -235,14 +265,12 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
           : [];
         setUploads(compat);
         setIncompatibleUploads(incompat);
-        const first = compat[0] ?? incompat[0];
-        if (first) {
-          setSelectedUploadId(first.id);
-        }
       } catch (err: any) {
         if (!cancelled && isEpochCurrent(epoch)) {
           setError(
-            err instanceof Error ? err : new Error(String(err?.message || err))
+            new Error(
+              sanitizeUserErrorMessage(err, "Could not load game details.")
+            )
           );
         }
       } finally {
@@ -260,6 +288,9 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
 
   useEffect(() => {
     if (!isAndroidNative() || !installedCave) {
+      setInstalledCaveDetail(null);
+      setInstallSubdir(null);
+      setInstalledFiles([]);
       return;
     }
     void refreshInstalledFiles(installedCave, storageInfo);
@@ -293,27 +324,70 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
     [uploads, incompatibleUploads]
   );
 
-  const selectedUpload = useMemo(
-    () => allUploads.find((u) => u.id === selectedUploadId),
-    [allUploads, selectedUploadId]
+  // Only show Play when the installed upload is genuinely HTML5 AND an entry HTML file exists.
+  const installedUploadIsHtml = isHtmlUpload(installedCaveDetail?.upload);
+  const htmlEntryPoint = useMemo(
+    () => (installedUploadIsHtml ? resolveHtmlEntryPoint(installedFiles) : null),
+    [installedUploadIsHtml, installedFiles]
+  );
+  const canPlayHtml = Boolean(
+    installedCave && installedUploadIsHtml && installSubdir && htmlEntryPoint
   );
 
   const isDuplicateQueued = Boolean(activeDownload) || queueBusy;
 
-  const handleInstall = useCallback(() => {
-    if (!game || isDuplicateQueued || allUploads.length === 0) return;
-    setQueueBusy(true);
-    dispatch(
-      actions.queueGameInstall({
-        game,
-        uploadId: selectedUploadId,
-      })
-    );
-    window.setTimeout(() => setQueueBusy(false), 800);
-  }, [dispatch, game, isDuplicateQueued, allUploads.length, selectedUploadId]);
+  const handleConfirmInstall = useCallback(
+    (choice: { upload: Upload; exportSafUri: string | null }) => {
+      if (!game || isDuplicateQueued) return;
+      setInstallDialogOpen(false);
+      setQueueBusy(true);
+      if (choice.exportSafUri) {
+        setSelectedSafUri(choice.exportSafUri);
+        setSecondaryFilesOpen(true);
+        dispatch(
+          actions.statusMessage({
+            message:
+              "Queued install in app-private storage. Use 'Optional SAF export' once finished to copy verified files.",
+          })
+        );
+      }
+      dispatch(
+        actions.queueGameInstall({
+          game,
+          uploadId: choice.upload.id,
+        })
+      );
+      window.setTimeout(() => setQueueBusy(false), 800);
+    },
+    [dispatch, game, isDuplicateQueued]
+  );
+
+  const handlePlayHtmlGame = useCallback(async () => {
+    if (!game || !installSubdir || !htmlEntryPoint || launching) return;
+    setLaunchError(null);
+    setLaunching(true);
+    try {
+      await htmlGame.launch({
+        gameId: game.id,
+        title: game.title,
+        relativeSubdir: installSubdir,
+        entryPath: htmlEntryPoint,
+      });
+    } catch (err: any) {
+      setLaunchError(
+        sanitizeUserErrorMessage(err, "Could not launch HTML5 game viewer.")
+      );
+    } finally {
+      setLaunching(false);
+    }
+  }, [game, installSubdir, htmlEntryPoint, launching]);
 
   const handleUpdate = useCallback(() => {
-    if (!availableUpdate || availableUpdate.choices.length === 0 || isDuplicateQueued) {
+    if (
+      !availableUpdate ||
+      availableUpdate.choices.length === 0 ||
+      isDuplicateQueued
+    ) {
       return;
     }
     setQueueBusy(true);
@@ -326,33 +400,47 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
     window.setTimeout(() => setQueueBusy(false), 800);
   }, [dispatch, availableUpdate, isDuplicateQueued]);
 
-  const handleChooseSafFolder = useCallback(async () => {
+  const handleConfirmUninstall = useCallback(() => {
+    if (!installedCave) return;
+    setConfirmUninstallOpen(false);
+    dispatch(actions.queueCaveUninstall({ caveId: installedCave.id }));
+  }, [dispatch, installedCave]);
+
+  const handleAddSafFolder = useCallback(async (): Promise<SafLocationEntry | null> => {
     setExportError(null);
     const result = await addSafLocation();
     if (result.status === "cancelled") {
-      return;
+      return null;
     }
     if (result.status === "error") {
       setExportError(result.message);
-      return;
+      return null;
     }
-    setSafFolder(result.directory);
+    setSelectedSafUri(result.directory.uri);
+    await refreshSafLocations();
     dispatch(actions.installLocationsChanged({}));
     if (installedCave) {
       await refreshInstalledFiles(installedCave, storageInfo);
     }
-  }, [dispatch, installedCave, refreshInstalledFiles, storageInfo]);
+    return result.directory;
+  }, [
+    dispatch,
+    installedCave,
+    refreshInstalledFiles,
+    refreshSafLocations,
+    storageInfo,
+  ]);
 
   const handleExportFile = useCallback(
     async (file: AndroidInstalledFile) => {
-      if (!safFolder?.uri) return;
+      if (!activeSafFolder?.uri) return;
       setExportError(null);
       const downloadId = `game-${gameId}-export-${Date.now()}`;
       try {
         const snapshot = await downloads.exportToSaf({
           downloadId,
           stagedRelativePath: file.relativePath,
-          treeUri: safFolder.uri,
+          treeUri: activeSafFolder.uri,
           destinationName: basename(file.relativePath),
           sourceKind: "installs",
         });
@@ -364,10 +452,12 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
           );
         }
       } catch (err: any) {
-        setExportError(err?.message || "Export failed.");
+        setExportError(
+          sanitizeUserErrorMessage(err, "Export failed.")
+        );
       }
     },
-    [gameId, safFolder]
+    [activeSafFolder, gameId]
   );
 
   if (loading) {
@@ -387,16 +477,19 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
   const pct = activeProgress
     ? Math.max(0, Math.min(100, Math.round(activeProgress.progress * 100)))
     : 0;
-  const freeBytes = storageInfo?.availableBytes ?? 0;
-  const selectedSize = selectedUpload?.size ?? 0;
-  const lowSpaceWarning =
-    storageInfo !== null && selectedSize > 0 && freeBytes < selectedSize;
+  const installedUpload = installedCaveDetail?.upload;
+  const installedVersion =
+    installedCaveDetail?.build?.userVersion ||
+    (installedCaveDetail?.build?.version
+      ? `Build ${installedCaveDetail.build.version}`
+      : undefined);
 
   return (
     <Page>
       <div className="android-game-page">
         <div className="android-view-eyebrow">
-          <Icon icon="heart-filled" /> Library &amp; Install Management
+          <Icon icon={installedCave ? "checkmark" : "heart-filled"} />{" "}
+          {installedCave ? "Installed Game" : "Game Details"}
         </div>
 
         <div className="android-game-hero">
@@ -423,6 +516,18 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
               ) : (
                 <span className="android-status-badge">Not installed</span>
               )}
+              {installedVersion ? (
+                <span className="android-platform-tag">
+                  {installedVersion}
+                </span>
+              ) : null}
+              {installedUpload ? (
+                formatUploadPlatformTags(installedUpload).map((tag) => (
+                  <span key={tag} className="android-platform-tag">
+                    {tag}
+                  </span>
+                ))
+              ) : null}
               {availableUpdate ? (
                 <span className="android-status-badge update">
                   <Icon icon="upload-to-cloud" /> Update available
@@ -431,17 +536,28 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
             </div>
 
             <div className="android-game-actions">
+              {canPlayHtml ? (
+                <Button
+                  primary
+                  icon="play"
+                  disabled={launching}
+                  onClick={() => void handlePlayHtmlGame()}
+                >
+                  {launching ? "Opening…" : "Play"}
+                </Button>
+              ) : null}
+
               <Button
-                primary
+                primary={!canPlayHtml}
                 icon="download"
                 disabled={isDuplicateQueued || allUploads.length === 0}
-                onClick={handleInstall}
+                onClick={() => setInstallDialogOpen(true)}
               >
                 {activeDownload
                   ? "Download in progress…"
                   : installedCave
-                  ? "Download / Reinstall"
-                  : "Download & Install"}
+                  ? "Reinstall / Switch upload"
+                  : "Install"}
               </Button>
 
               {availableUpdate ? (
@@ -454,17 +570,72 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                 </Button>
               ) : null}
 
+              {installedCave ? (
+                <Button
+                  icon="delete"
+                  disabled={isDuplicateQueued}
+                  onClick={() => setConfirmUninstallOpen(true)}
+                >
+                  Uninstall
+                </Button>
+              ) : null}
+
               <Button
                 icon="open"
                 onClick={() =>
                   dispatch(actions.openInExternalBrowser({ url: game.url }))
                 }
               >
-                View Store Page
+                Open store page
               </Button>
             </div>
+
+            {launchError ? (
+              <p className="android-error-text">{launchError}</p>
+            ) : null}
+
+            {installedCave && !installedUploadIsHtml && !loadingFiles ? (
+              <p className="android-note">
+                This installed upload is not an HTML5 browser game. Windows,
+                Linux, and macOS binaries cannot run on Android; you can manage
+                or uninstall it here, or install an HTML5 version if one is
+                available.
+              </p>
+            ) : null}
+
+            {installedCave &&
+            installedUploadIsHtml &&
+            !loadingFiles &&
+            !htmlEntryPoint ? (
+              <p className="android-note">
+                An HTML5 upload is installed, but no <code>index.html</code>{" "}
+                entry file was detected inside the package.
+              </p>
+            ) : null}
           </div>
         </div>
+
+        {/* Inline uninstall confirmation */}
+        {confirmUninstallOpen && installedCave ? (
+          <section className="android-panel android-panel-error">
+            <div className="android-panel-header">
+              <strong>Uninstall {game.title}?</strong>
+            </div>
+            <p className="android-muted">
+              This removes the installed files (
+              {fileSize(installedCave.installedSize ?? 0)}) from app-private
+              storage.
+            </p>
+            <div className="android-game-actions">
+              <Button onClick={() => setConfirmUninstallOpen(false)}>
+                Cancel
+              </Button>
+              <Button primary icon="delete" onClick={handleConfirmUninstall}>
+                Uninstall
+              </Button>
+            </div>
+          </section>
+        ) : null}
 
         {/* Active download & extraction progress */}
         {activeDownload ? (
@@ -499,7 +670,7 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                     )
                   }
                 >
-                  View queue
+                  View downloads
                 </Button>
                 <Button
                   icon="cross"
@@ -514,14 +685,17 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
           </section>
         ) : null}
 
-        {/* Last completed or failed status */}
+        {/* Last failed download status */}
         {!activeDownload && lastFinishedForGame?.error ? (
           <section className="android-panel android-panel-error">
             <div className="android-panel-header">
               <strong>Last download failed</strong>
             </div>
             <p className="android-error-text">
-              {lastFinishedForGame.errorMessage || lastFinishedForGame.error}
+              {sanitizeUserErrorMessage(
+                lastFinishedForGame.errorMessage || lastFinishedForGame.error,
+                "The download failed. Please check your connection and retry."
+              )}
             </p>
             <div className="android-panel-row">
               <Button
@@ -538,10 +712,10 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
           </section>
         ) : null}
 
-        {/* Desktop-style Install Plan / Upload Selection */}
+        {/* Available Uploads overview */}
         <section className="android-panel">
           <div className="android-panel-header">
-            <strong>Choose upload to install</strong>
+            <strong>Available uploads ({allUploads.length})</strong>
             <Button
               icon="folder-open"
               onClick={() =>
@@ -553,37 +727,9 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                 )
               }
             >
-              Storage settings
+              Manage install locations
             </Button>
           </div>
-
-          {storageInfo ? (
-            <div className="android-install-plan-box">
-              <div className="android-plan-row">
-                <span className="android-muted">Install destination</span>
-                <span className="android-plan-val">
-                  App-private Butler storage
-                </span>
-              </div>
-              <div className="android-plan-row">
-                <span className="android-muted">Available space</span>
-                <span className="android-plan-val">{fileSize(freeBytes)}</span>
-              </div>
-              {selectedSize > 0 ? (
-                <div className="android-plan-row">
-                  <span className="android-muted">Download size</span>
-                  <span className="android-plan-val">
-                    {fileSize(selectedSize)}
-                  </span>
-                </div>
-              ) : null}
-              {lowSpaceWarning ? (
-                <p className="android-error-text">
-                  Free space appears smaller than the selected upload archive.
-                </p>
-              ) : null}
-            </div>
-          ) : null}
 
           {allUploads.length === 0 ? (
             <p className="android-muted">
@@ -592,26 +738,20 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
           ) : (
             <div className="android-upload-list">
               {allUploads.map((upload) => {
-                const selected = upload.id === selectedUploadId;
-                const tags = formatUploadPlatformTags(upload);
+                const info = classifyUploadForAndroid(upload);
                 return (
-                  <label
-                    key={upload.id}
-                    className={`android-upload-item${selected ? " selected" : ""}`}
-                  >
-                    <input
-                      type="radio"
-                      name="android-upload"
-                      checked={selected}
-                      disabled={isDuplicateQueued}
-                      onChange={() => setSelectedUploadId(upload.id)}
-                    />
+                  <div key={upload.id} className="android-file-row">
                     <div className="android-upload-info">
                       <div className="android-upload-name-wrap">
+                        <Icon
+                          icon={
+                            info.category === "html" ? "html5" : "download"
+                          }
+                        />{" "}
                         {formatUploadTitle(upload)}
                       </div>
                       <div className="android-status-tags">
-                        {tags.map((tag) => (
+                        {info.platformTags.map((tag) => (
                           <span key={tag} className="android-platform-tag">
                             {tag}
                           </span>
@@ -619,128 +759,150 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                         <span className="android-muted">
                           {fileSize(upload.size || 0)}
                         </span>
+                        {info.category === "html" ? (
+                          <span className="android-status-badge installed">
+                            Playable in-app
+                          </span>
+                        ) : null}
                       </div>
                     </div>
-                  </label>
+                  </div>
                 );
               })}
             </div>
           )}
-
-          <p className="android-note">
-            Butler downloads, extracts, and verifies files inside app-private
-            POSIX storage. Windows, Linux, and macOS binaries cannot execute on
-            Android, and direct APK installation is not enabled in this build.
-          </p>
         </section>
 
-        {/* Installed Files & SAF Export */}
+        {/* Secondary collapsible installed files & optional SAF export */}
         {installedCave ? (
           <section className="android-panel">
-            <div className="android-panel-header">
-              <strong>Installed files &amp; SAF export</strong>
-              <Button
-                icon="folder-open"
-                disabled={loadingFiles}
-                onClick={() => void handleChooseSafFolder()}
-              >
-                {safFolder ? "Change SAF folder" : "Choose SAF folder"}
-              </Button>
-            </div>
+            <button
+              type="button"
+              className="android-collapsible-toggle"
+              aria-expanded={secondaryFilesOpen}
+              onClick={() => setSecondaryFilesOpen((prev) => !prev)}
+            >
+              <span>
+                <Icon icon="folder" /> Installed files ({installedFiles.length})
+                &amp; optional SAF export
+              </span>
+              <Icon
+                icon={secondaryFilesOpen ? "triangle-down" : "triangle-right"}
+              />
+            </button>
 
-            {safFolder ? (
-              <div className="android-muted">
-                Export destination: <strong>{safFolder.displayName}</strong>
-                {safFolder.isDefault ? " (default)" : ""}
-              </div>
-            ) : (
-              <p className="android-muted">
-                Select a persisted Android folder (SAF) to copy verified
-                installed files out with SHA-256 verification and overwrite
-                protection.
-              </p>
-            )}
-
-            {loadingFiles ? <LoadingCircle progress={-1} /> : null}
-
-            {exportError ? (
-              <p className="android-error-text">{exportError}</p>
-            ) : null}
-
-            {activeExport ? (
-              <div className="android-export-status">
-                <div className="android-panel-header">
-                  <strong>
-                    {activeExport.displayName} — {activeExport.phase}
-                  </strong>
-                  <span>{Math.round(activeExport.progress * 100)}%</span>
+            {secondaryFilesOpen ? (
+              <div className="android-collapsible-body">
+                <div className="android-panel-row">
+                  <span className="android-muted">
+                    {activeSafFolder ? (
+                      <>
+                        Export copy destination:{" "}
+                        <strong>{activeSafFolder.displayName}</strong>
+                      </>
+                    ) : (
+                      "No SAF export folder selected."
+                    )}
+                  </span>
+                  <Button
+                    icon="folder-open"
+                    disabled={loadingFiles}
+                    onClick={() => void handleAddSafFolder()}
+                  >
+                    {activeSafFolder ? "Add / Change folder" : "Choose folder"}
+                  </Button>
                 </div>
-                <div className="android-progress-track">
-                  <div
-                    className="android-progress-fill"
-                    style={{
-                      width: `${Math.max(
-                        0,
-                        Math.min(100, Math.round(activeExport.progress * 100))
-                      )}%`,
-                    }}
-                  />
-                </div>
-                {activeExport.phase === "exporting" ||
-                activeExport.phase === "verifying" ? (
-                  <div className="android-panel-row">
-                    <span className="android-muted">
-                      {fileSize(activeExport.bytesTransferred)} /{" "}
-                      {fileSize(activeExport.totalBytes)}
-                    </span>
-                    <Button
-                      icon="cross"
-                      onClick={() =>
-                        void downloads.cancel(activeExport.downloadId)
-                      }
-                    >
-                      Cancel export
-                    </Button>
-                  </div>
-                ) : null}
-                {activeExport.sha256 ? (
-                  <div className="android-muted android-sha">
-                    SHA-256 verified: {activeExport.sha256}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
 
-            {installedFiles.length > 0 ? (
-              <div className="android-upload-list">
-                {installedFiles.map((file) => (
-                  <div key={file.relativePath} className="android-file-row">
-                    <div className="android-upload-info">
-                      <div className="android-upload-name-wrap">
-                        {file.relativePath}
-                      </div>
-                      <div className="android-muted">
-                        {fileSize(file.sizeBytes)}
-                      </div>
+                {loadingFiles ? <LoadingCircle progress={-1} /> : null}
+                {exportError ? (
+                  <p className="android-error-text">{exportError}</p>
+                ) : null}
+
+                {activeExport ? (
+                  <div className="android-export-status">
+                    <div className="android-panel-header">
+                      <strong>
+                        {activeExport.displayName} — {activeExport.phase}
+                      </strong>
+                      <span>{Math.round(activeExport.progress * 100)}%</span>
                     </div>
-                    <Button
-                      icon="download"
-                      disabled={!safFolder}
-                      onClick={() => void handleExportFile(file)}
-                    >
-                      Export
-                    </Button>
+                    <div className="android-progress-track">
+                      <div
+                        className="android-progress-fill"
+                        style={{
+                          width: `${Math.max(
+                            0,
+                            Math.min(100, Math.round(activeExport.progress * 100))
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    {activeExport.phase === "exporting" ||
+                    activeExport.phase === "verifying" ? (
+                      <div className="android-panel-row">
+                        <span className="android-muted">
+                          {fileSize(activeExport.bytesTransferred)} /{" "}
+                          {fileSize(activeExport.totalBytes)}
+                        </span>
+                        <Button
+                          icon="cross"
+                          onClick={() =>
+                            void downloads.cancel(activeExport.downloadId)
+                          }
+                        >
+                          Cancel export
+                        </Button>
+                      </div>
+                    ) : null}
                   </div>
-                ))}
+                ) : null}
+
+                {installedFiles.length > 0 ? (
+                  <div className="android-upload-list">
+                    {installedFiles.map((file) => (
+                      <div key={file.relativePath} className="android-file-row">
+                        <div className="android-upload-info">
+                          <div className="android-upload-name-wrap">
+                            {file.relativePath}
+                          </div>
+                          <div className="android-muted">
+                            {fileSize(file.sizeBytes)}
+                          </div>
+                        </div>
+                        <Button
+                          icon="download"
+                          disabled={!activeSafFolder}
+                          onClick={() => void handleExportFile(file)}
+                        >
+                          Export copy
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                ) : !loadingFiles ? (
+                  <p className="android-muted">
+                    No files listed inside the app-private install folder yet.
+                  </p>
+                ) : null}
               </div>
-            ) : !loadingFiles ? (
-              <p className="android-muted">
-                No files listed inside the app-private install folder yet.
-              </p>
             ) : null}
           </section>
         ) : null}
       </div>
+
+      {installDialogOpen ? (
+        <AndroidInstallDialog
+          game={game}
+          uploads={uploads}
+          incompatibleUploads={incompatibleUploads}
+          storageInfo={storageInfo}
+          safLocations={safLocations}
+          busy={isDuplicateQueued}
+          onAddSafLocation={handleAddSafFolder}
+          onCancel={() => setInstallDialogOpen(false)}
+          onConfirmInstall={handleConfirmInstall}
+        />
+      ) : null}
     </Page>
   );
 };

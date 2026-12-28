@@ -35,6 +35,57 @@ import {
 
 export const ANDROID_DEFAULT_INSTALL_LOCATION_ID = "android-default";
 
+export const BUTLER_RPC_TIMEOUTS_MS = {
+  downloadsDrive: 3_600_000,
+  checkUpdate: 180_000,
+  installPlan: 60_000,
+  defaultCall: 30_000,
+} as const;
+
+export function getButlerRpcTimeoutMs(method: string): number {
+  switch (method.trim()) {
+    case "Downloads.Drive":
+      return BUTLER_RPC_TIMEOUTS_MS.downloadsDrive;
+    case "CheckUpdate":
+      return BUTLER_RPC_TIMEOUTS_MS.checkUpdate;
+    case "Install.GetUploads":
+    case "Install.PlanUpload":
+    case "Install.Queue":
+    case "Install.Perform":
+    case "Uninstall.Perform":
+      return BUTLER_RPC_TIMEOUTS_MS.installPlan;
+    default:
+      return BUTLER_RPC_TIMEOUTS_MS.defaultCall;
+  }
+}
+
+export function sanitizeUserErrorMessage(
+  err: unknown,
+  fallback: string
+): string {
+  const raw =
+    typeof err === "string"
+      ? err
+      : err && typeof err === "object" && typeof (err as any).message === "string"
+      ? (err as any).message
+      : "";
+  if (!raw.trim()) {
+    return fallback;
+  }
+  // Strip raw stderr tails or PID diagnostic dumps if returned by an older native build.
+  const cleaned = raw
+    .replace(/\s*\(pid=[^)]*stderrTail=\[[\s\S]*$/i, "")
+    .replace(/\s*stderrTail=\[[\s\S]*$/i, "")
+    .trim();
+  if (!cleaned) {
+    return fallback;
+  }
+  if (/timed out/i.test(cleaned)) {
+    return `${cleaned.replace(/\.+$/, "")}. Please retry or check your connection.`;
+  }
+  return cleaned;
+}
+
 export interface DownloadReactorDeps {
   isNativeAndroid: () => boolean;
   butlerdCall: <T = any>(
@@ -66,6 +117,9 @@ const defaultDeps: DownloadReactorDeps = {
 
 let activeDriveRequestId: string | null = null;
 let driveStartingOrRunning = false;
+let inFlightDownloadsRefresh: Promise<void> | null = null;
+let inFlightCavesRefresh: Promise<void> | null = null;
+let inFlightUpdateCheck: Promise<void> | null = null;
 let cachedInstallLocation: {
   epoch: number;
   locationId: string;
@@ -194,6 +248,9 @@ export async function refreshAndroidDownloads(
   store: Store,
   deps: DownloadReactorDeps = defaultDeps
 ): Promise<void> {
+  if (inFlightDownloadsRefresh) {
+    return inFlightDownloadsRefresh;
+  }
   const epoch = getAuthEpoch();
   if (!deps.isNativeAndroid()) {
     const err = new ButlerUnavailableError("Downloads.List");
@@ -203,38 +260,53 @@ export async function refreshAndroidDownloads(
   if (!store.getState().setup.done || !store.getState().profile.profile) {
     return;
   }
-  try {
-    const res = await deps.butlerdCall<{ downloads?: Download[] }>(
-      "Downloads.List",
-      {}
-    );
-    if (!canApplyAuthenticatedResult(store, epoch)) {
-      return;
+  const promise = (async () => {
+    try {
+      const res = await deps.butlerdCall<{ downloads?: Download[] }>(
+        "Downloads.List",
+        {},
+        { timeoutMs: getButlerRpcTimeoutMs("Downloads.List") }
+      );
+      if (!canApplyAuthenticatedResult(store, epoch)) {
+        return;
+      }
+      store.dispatch(
+        actions.downloadsListed({
+          downloads: Array.isArray(res?.downloads) ? res.downloads : [],
+        })
+      );
+    } catch (err: any) {
+      if (!isEpochCurrent(epoch)) {
+        return;
+      }
+      if (handleExpiredIfNeeded(store, err, epoch)) {
+        return;
+      }
+      store.dispatch(
+        actions.statusMessage({
+          message: sanitizeUserErrorMessage(
+            err,
+            "Could not refresh downloads list."
+          ),
+        })
+      );
     }
-    store.dispatch(
-      actions.downloadsListed({
-        downloads: Array.isArray(res?.downloads) ? res.downloads : [],
-      })
-    );
-  } catch (err: any) {
-    if (!isEpochCurrent(epoch)) {
-      return;
+  })().finally(() => {
+    if (inFlightDownloadsRefresh === promise) {
+      inFlightDownloadsRefresh = null;
     }
-    if (handleExpiredIfNeeded(store, err, epoch)) {
-      return;
-    }
-    store.dispatch(
-      actions.statusMessage({
-        message: err?.message || "Could not refresh downloads list.",
-      })
-    );
-  }
+  });
+  inFlightDownloadsRefresh = promise;
+  return promise;
 }
 
 export async function refreshAndroidCaves(
   store: Store,
   deps: DownloadReactorDeps = defaultDeps
 ): Promise<void> {
+  if (inFlightCavesRefresh) {
+    return inFlightCavesRefresh;
+  }
   const epoch = getAuthEpoch();
   if (!deps.isNativeAndroid()) {
     return;
@@ -242,60 +314,77 @@ export async function refreshAndroidCaves(
   if (!store.getState().setup.done || !store.getState().profile.profile) {
     return;
   }
-  try {
-    const allCaves: Cave[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < 20; page++) {
-      const res = await deps.butlerdCall<{
-        items?: Cave[];
-        nextCursor?: string;
-      }>("Fetch.Caves", cursor ? { cursor } : {});
+  const promise = (async () => {
+    try {
+      const allCaves: Cave[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page++) {
+        const res = await deps.butlerdCall<{
+          items?: Cave[];
+          nextCursor?: string;
+        }>(
+          "Fetch.Caves",
+          cursor ? { cursor } : {},
+          { timeoutMs: getButlerRpcTimeoutMs("Fetch.Caves") }
+        );
+        if (!canApplyAuthenticatedResult(store, epoch)) {
+          return;
+        }
+        if (Array.isArray(res?.items)) {
+          allCaves.push(...res.items);
+        }
+        if (!res?.nextCursor) {
+          break;
+        }
+        cursor = res.nextCursor;
+      }
       if (!canApplyAuthenticatedResult(store, epoch)) {
         return;
       }
-      if (Array.isArray(res?.items)) {
-        allCaves.push(...res.items);
+      // Only mark caves with stats.installedAt as installed in commons state.
+      const installedSummaries: CaveSummary[] = allCaves
+        .filter((cave) =>
+          Boolean(cave?.id && cave?.game?.id && cave.stats?.installedAt)
+        )
+        .map((cave) => ({
+          id: cave.id,
+          gameId: cave.game.id,
+          lastTouchedAt: cave.stats?.lastTouchedAt,
+          secondsRun: cave.stats?.secondsRun ?? 0,
+          installedSize: cave.installInfo?.installedSize ?? 0,
+          localSecondsRun: cave.stats?.localSecondsRun,
+          localLastRunAt: cave.stats?.localLastRunAt,
+          interaction: cave.interaction,
+        }));
+      store.dispatch(
+        actions.commonsUpdated({
+          caves: indexById(installedSummaries),
+          caveIdsByGameId: groupIdBy(installedSummaries, "gameId"),
+        })
+      );
+    } catch (err: any) {
+      if (!isEpochCurrent(epoch)) {
+        return;
       }
-      if (!res?.nextCursor) {
-        break;
+      if (handleExpiredIfNeeded(store, err, epoch)) {
+        return;
       }
-      cursor = res.nextCursor;
+      store.dispatch(
+        actions.statusMessage({
+          message: sanitizeUserErrorMessage(
+            err,
+            "Could not refresh installed games."
+          ),
+        })
+      );
     }
-    if (!canApplyAuthenticatedResult(store, epoch)) {
-      return;
+  })().finally(() => {
+    if (inFlightCavesRefresh === promise) {
+      inFlightCavesRefresh = null;
     }
-    // Only mark caves with stats.installedAt as installed in commons state.
-    const installedSummaries: CaveSummary[] = allCaves
-      .filter((cave) => Boolean(cave?.id && cave?.game?.id && cave.stats?.installedAt))
-      .map((cave) => ({
-        id: cave.id,
-        gameId: cave.game.id,
-        lastTouchedAt: cave.stats?.lastTouchedAt,
-        secondsRun: cave.stats?.secondsRun ?? 0,
-        installedSize: cave.installInfo?.installedSize ?? 0,
-        localSecondsRun: cave.stats?.localSecondsRun,
-        localLastRunAt: cave.stats?.localLastRunAt,
-        interaction: cave.interaction,
-      }));
-    store.dispatch(
-      actions.commonsUpdated({
-        caves: indexById(installedSummaries),
-        caveIdsByGameId: groupIdBy(installedSummaries, "gameId"),
-      })
-    );
-  } catch (err: any) {
-    if (!isEpochCurrent(epoch)) {
-      return;
-    }
-    if (handleExpiredIfNeeded(store, err, epoch)) {
-      return;
-    }
-    store.dispatch(
-      actions.statusMessage({
-        message: err?.message || "Could not refresh installed games.",
-      })
-    );
-  }
+  });
+  inFlightCavesRefresh = promise;
+  return promise;
 }
 
 export interface QueueAndroidInstallParams {
@@ -404,7 +493,8 @@ export async function queueAndroidGameInstall(
 
     const result = await deps.butlerdCall<InstallQueueResult>(
       "Install.Queue",
-      queueParams
+      queueParams,
+      { timeoutMs: getButlerRpcTimeoutMs("Install.Queue") }
     );
     if (!canApplyAuthenticatedResult(store, epoch)) {
       return { ok: false, errorCode: "SESSION_CHANGED" };
@@ -421,7 +511,10 @@ export async function queueAndroidGameInstall(
     if (handleExpiredIfNeeded(store, err, epoch)) {
       return { ok: false, errorCode: "SESSION_EXPIRED" };
     }
-    const message = err?.message || "Could not queue game download.";
+    const message = sanitizeUserErrorMessage(
+      err,
+      "Could not queue game download."
+    );
     store.dispatch(actions.statusMessage({ message }));
     return {
       ok: false,
@@ -435,6 +528,9 @@ export async function checkAndroidGameUpdates(
   store: Store,
   deps: DownloadReactorDeps = defaultDeps
 ): Promise<void> {
+  if (inFlightUpdateCheck) {
+    return inFlightUpdateCheck;
+  }
   const epoch = getAuthEpoch();
   if (!deps.isNativeAndroid()) {
     const err = new ButlerUnavailableError("CheckUpdate");
@@ -445,49 +541,109 @@ export async function checkAndroidGameUpdates(
     return;
   }
 
-  let listenerHandle: { remove: () => Promise<void> } | null = null;
-  store.dispatch(actions.gameUpdateCheckStatus({ checking: true, progress: 0 }));
-  try {
-    listenerHandle = await deps.addNotificationListener((event) => {
+  const promise = (async () => {
+    let listenerHandle: { remove: () => Promise<void> } | null = null;
+    store.dispatch(
+      actions.gameUpdateCheckStatus({ checking: true, progress: 0 })
+    );
+    try {
+      listenerHandle = await deps.addNotificationListener((event) => {
+        if (!canApplyAuthenticatedResult(store, epoch)) {
+          return;
+        }
+        if (event.method === "GameUpdateAvailable") {
+          const update = (event.params as { update?: GameUpdate } | undefined)
+            ?.update;
+          if (update?.caveId) {
+            store.dispatch(actions.gameUpdateAvailable({ update }));
+          }
+        }
+      });
+
+      const res = await deps.butlerdCall<CheckUpdateResult>(
+        "CheckUpdate",
+        {},
+        { timeoutMs: getButlerRpcTimeoutMs("CheckUpdate") }
+      );
       if (!canApplyAuthenticatedResult(store, epoch)) {
         return;
       }
-      if (event.method === "GameUpdateAvailable") {
-        const update = (event.params as { update?: GameUpdate } | undefined)
-          ?.update;
+      const updates = Array.isArray(res?.updates) ? res.updates : [];
+      for (const update of updates) {
         if (update?.caveId) {
           store.dispatch(actions.gameUpdateAvailable({ update }));
         }
       }
-    });
-
-    const res = await deps.butlerdCall<CheckUpdateResult>("CheckUpdate", {});
-    if (!canApplyAuthenticatedResult(store, epoch)) {
-      return;
-    }
-    const updates = Array.isArray(res?.updates) ? res.updates : [];
-    for (const update of updates) {
-      if (update?.caveId) {
-        store.dispatch(actions.gameUpdateAvailable({ update }));
+    } catch (err: any) {
+      if (isEpochCurrent(epoch) && !handleExpiredIfNeeded(store, err, epoch)) {
+        store.dispatch(
+          actions.statusMessage({
+            message: sanitizeUserErrorMessage(
+              err,
+              "Could not check for game updates."
+            ),
+          })
+        );
+      }
+    } finally {
+      if (listenerHandle) {
+        listenerHandle.remove().catch(() => {});
+      }
+      if (isEpochCurrent(epoch)) {
+        store.dispatch(
+          actions.gameUpdateCheckStatus({ checking: false, progress: -1 })
+        );
       }
     }
+  })().finally(() => {
+    if (inFlightUpdateCheck === promise) {
+      inFlightUpdateCheck = null;
+    }
+  });
+  inFlightUpdateCheck = promise;
+  return promise;
+}
+
+export async function uninstallAndroidCave(
+  store: Store,
+  caveId: string,
+  hard = true,
+  deps: DownloadReactorDeps = defaultDeps
+): Promise<{ ok: boolean; errorMessage?: string }> {
+  const epoch = getAuthEpoch();
+  if (!deps.isNativeAndroid()) {
+    const err = new ButlerUnavailableError("Uninstall.Perform");
+    store.dispatch(actions.statusMessage({ message: err.message }));
+    return { ok: false, errorMessage: err.message };
+  }
+  try {
+    await deps.butlerdCall(
+      "Uninstall.Perform",
+      { caveId, hard },
+      { timeoutMs: getButlerRpcTimeoutMs("Uninstall.Perform") }
+    );
+    if (!canApplyAuthenticatedResult(store, epoch)) {
+      return { ok: false, errorMessage: "Session changed." };
+    }
+    store.dispatch(actions.uninstallEnded({}));
+    store.dispatch(
+      actions.statusMessage({ message: "Game uninstalled and files removed." })
+    );
+    await refreshAndroidCaves(store, deps);
+    return { ok: true };
   } catch (err: any) {
-    if (isEpochCurrent(epoch) && !handleExpiredIfNeeded(store, err, epoch)) {
-      store.dispatch(
-        actions.statusMessage({
-          message: err?.message || "Could not check for game updates.",
-        })
-      );
+    if (!isEpochCurrent(epoch)) {
+      return { ok: false, errorMessage: "Session changed." };
     }
-  } finally {
-    if (listenerHandle) {
-      listenerHandle.remove().catch(() => {});
+    if (handleExpiredIfNeeded(store, err, epoch)) {
+      return { ok: false, errorMessage: "Session expired." };
     }
-    if (isEpochCurrent(epoch)) {
-      store.dispatch(
-        actions.gameUpdateCheckStatus({ checking: false, progress: -1 })
-      );
-    }
+    const message = sanitizeUserErrorMessage(
+      err,
+      "Could not uninstall game."
+    );
+    store.dispatch(actions.statusMessage({ message }));
+    return { ok: false, errorMessage: message };
   }
 }
 
@@ -618,13 +774,23 @@ async function pollDrive(
       }
     });
 
-    await deps.butlerdCall("Downloads.Drive", {}, { requestId });
+    await deps.butlerdCall(
+      "Downloads.Drive",
+      {},
+      {
+        requestId,
+        timeoutMs: getButlerRpcTimeoutMs("Downloads.Drive"),
+      }
+    );
   } catch (err: any) {
     if (!isCancelledError(err) && isEpochCurrent(epoch)) {
       if (!handleExpiredIfNeeded(store, err, epoch)) {
         store.dispatch(
           actions.statusMessage({
-            message: err?.message || "Download queue stopped unexpectedly.",
+            message: sanitizeUserErrorMessage(
+              err,
+              "Download queue stopped unexpectedly."
+            ),
           })
         );
       }
@@ -804,16 +970,41 @@ export function registerAndroidDownloadReactors(
       if (isEpochCurrent(epoch) && !handleExpiredIfNeeded(store, err, epoch)) {
         store.dispatch(
           actions.statusMessage({
-            message: err?.message || "Could not clear finished downloads.",
+            message: sanitizeUserErrorMessage(
+              err,
+              "Could not clear finished downloads."
+            ),
           })
         );
       }
     }
+  });
+
+  watcher.on(actions.showDownloadError, async (store, action) => {
+    const id = action.payload.id;
+    const item = store.getState().downloads.items[id];
+    const gameTitle = item?.game?.title || "Download";
+    const friendly = sanitizeUserErrorMessage(
+      item?.errorMessage || item?.error,
+      "The download encountered an error. Check your network connection and available storage, then retry."
+    );
+    store.dispatch(
+      actions.statusMessage({
+        message: `${gameTitle}: ${friendly}`,
+      })
+    );
+  });
+
+  watcher.on(actions.queueCaveUninstall, async (store, action) => {
+    await uninstallAndroidCave(store, action.payload.caveId, true, deps);
   });
 }
 
 export function resetDownloadReactorStateForTests(): void {
   activeDriveRequestId = null;
   driveStartingOrRunning = false;
+  inFlightDownloadsRefresh = null;
+  inFlightCavesRefresh = null;
+  inFlightUpdateCheck = null;
   cachedInstallLocation = null;
 }

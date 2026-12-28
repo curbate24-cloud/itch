@@ -17,6 +17,8 @@ import {
   type AndroidStorageInfo,
   type DownloadExportToSafOptions,
   type DownloadPhase,
+  type LaunchHtmlGameOptions,
+  type LaunchHtmlGameResult,
   type OAuthCancelOptions,
   type OAuthPhase,
   type OAuthProfile,
@@ -57,6 +59,8 @@ export type {
   AndroidStorageInfo,
   DownloadExportToSafOptions,
   DownloadPhase,
+  LaunchHtmlGameOptions,
+  LaunchHtmlGameResult,
   OAuthCancelOptions,
   OAuthPhase,
   OAuthProfile,
@@ -566,6 +570,20 @@ export const downloads = {
         "downloads.progressListener",
         "requires native Android staging-to-SAF download bridge"
       )
+    );
+  },
+};
+
+export const htmlGame = {
+  launch: async (
+    options: LaunchHtmlGameOptions
+  ): Promise<LaunchHtmlGameResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.launchHtmlGame(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "htmlGame.launch",
+      "requires native Android isolated WebView game runner"
     );
   },
 };

@@ -2,6 +2,7 @@ import { actions } from "common/actions";
 import { fileSize } from "common/format/filesize";
 import React, { useCallback, useEffect, useState } from "react";
 import Button from "renderer/basics/Button";
+import Icon from "renderer/basics/Icon";
 import { useAppDispatch, useAppSelector } from "renderer/hooks/redux";
 import UpstreamDownloadsPage from "renderer/pages/DownloadsPage";
 import { MeatProps } from "renderer/scenes/HubScene/Meats/types";
@@ -12,6 +13,11 @@ import {
 } from "web/bridge";
 import { isAndroidNative } from "web/native-bridge";
 
+/**
+ * Restores the official upstream `DownloadsPage` as the primary queue experience,
+ * adding a compact Android storage/update toolbar and keeping secondary SAF
+ * exports tucked inside a collapsible drawer.
+ */
 const DownloadsPage = (props: MeatProps) => {
   const dispatch = useAppDispatch();
   const checkingUpdates = useAppSelector((rs) => rs.gameUpdates.checking);
@@ -19,6 +25,7 @@ const DownloadsPage = (props: MeatProps) => {
     null
   );
   const [exportsList, setExportsList] = useState<AndroidDownloadSnapshot[]>([]);
+  const [exportsOpen, setExportsOpen] = useState(false);
 
   const refreshNativeStatus = useCallback(async () => {
     if (!isAndroidNative()) {
@@ -31,6 +38,13 @@ const DownloadsPage = (props: MeatProps) => {
       ]);
       setStorageInfo(info);
       setExportsList(list);
+      if (
+        list.some(
+          (item) => item.phase === "exporting" || item.phase === "verifying"
+        )
+      ) {
+        setExportsOpen(true);
+      }
     } catch {
       // Leave previous snapshot intact if native probe is temporarily busy.
     }
@@ -46,6 +60,9 @@ const DownloadsPage = (props: MeatProps) => {
     downloads
       .addProgressListener((snapshot) => {
         if (!active) return;
+        if (snapshot.phase === "exporting" || snapshot.phase === "verifying") {
+          setExportsOpen(true);
+        }
         setExportsList((prev) => {
           const next = prev.filter(
             (item) => item.downloadId !== snapshot.downloadId
@@ -69,6 +86,10 @@ const DownloadsPage = (props: MeatProps) => {
     await downloads.clearFinished();
     await refreshNativeStatus();
   }, [refreshNativeStatus]);
+
+  const activeExportCount = exportsList.filter(
+    (item) => item.phase === "exporting" || item.phase === "verifying"
+  ).length;
 
   return (
     <div className="android-downloads-wrapper">
@@ -97,86 +118,116 @@ const DownloadsPage = (props: MeatProps) => {
             </Button>
             {storageInfo ? (
               <span className="android-muted">
-                App storage free:{" "}
+                Free space:{" "}
                 <strong>{fileSize(storageInfo.availableBytes)}</strong>
                 {storageInfo.totalBytes > 0
-                  ? ` of ${fileSize(storageInfo.totalBytes)}`
+                  ? ` / ${fileSize(storageInfo.totalBytes)}`
                   : ""}
               </span>
             ) : null}
           </div>
 
-          <p className="android-note">
-            Butler downloads and verifies games in app-private POSIX storage.
-            Desktop binaries cannot run on Android; verified files can be
-            exported to your saved SAF folders.
-          </p>
-
           {exportsList.length > 0 ? (
-            <div className="android-exports-list">
-              <div className="android-panel-header">
-                <strong>SAF Exports ({exportsList.length})</strong>
-                <Button icon="delete" onClick={() => void handleClearExports()}>
-                  Clear finished
-                </Button>
-              </div>
-              {exportsList.map((item) => {
-                const pct = Math.max(
-                  0,
-                  Math.min(100, Math.round((item.progress || 0) * 100))
-                );
-                return (
-                  <div key={item.downloadId} className="android-location-card">
-                    <div className="android-file-row">
-                      <div className="android-upload-info">
-                        <div className="android-upload-name-wrap">
-                          {item.displayName}
-                        </div>
-                        <div className="android-muted">
-                          {item.errorMessage
-                            ? item.errorMessage
-                            : `${fileSize(item.bytesTransferred)} / ${fileSize(
-                                item.totalBytes
-                              )}${
-                                item.sha256
-                                  ? ` · SHA-256 ${item.sha256.slice(0, 12)}…`
-                                  : ""
-                              }`}
-                        </div>
-                      </div>
-                      <span
-                        className={`android-status-badge${
-                          item.phase === "completed"
-                            ? " installed"
-                            : item.phase === "failed"
-                            ? " error"
-                            : ""
-                        }`}
-                      >
-                        {item.phase}
-                      </span>
-                      {item.phase === "exporting" ||
-                      item.phase === "verifying" ? (
-                        <Button
-                          icon="cross"
-                          onClick={() => void downloads.cancel(item.downloadId)}
-                        >
-                          Cancel
-                        </Button>
-                      ) : null}
-                    </div>
-                    {item.phase === "exporting" ||
-                    item.phase === "verifying" ? (
-                      <div className="android-progress-track">
-                        <div
-                          className="android-progress-fill"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    ) : null}
+            <div className="android-secondary-exports">
+              <button
+                type="button"
+                className="android-collapsible-toggle compact"
+                aria-expanded={exportsOpen}
+                onClick={() => setExportsOpen((prev) => !prev)}
+              >
+                <span>
+                  <Icon icon="folder-open" /> Optional SAF file exports (
+                  {exportsList.length}
+                  {activeExportCount > 0
+                    ? ` · ${activeExportCount} active`
+                    : ""}
+                  )
+                </span>
+                <Icon
+                  icon={exportsOpen ? "triangle-down" : "triangle-right"}
+                />
+              </button>
+
+              {exportsOpen ? (
+                <div className="android-exports-list">
+                  <div className="android-panel-header">
+                    <span className="android-muted">
+                      Copies exported from app-private Butler storage
+                    </span>
+                    <Button
+                      icon="delete"
+                      onClick={() => void handleClearExports()}
+                    >
+                      Clear finished
+                    </Button>
                   </div>
-                );
-              })}
+                  {exportsList.map((item) => {
+                    const pct = Math.max(
+                      0,
+                      Math.min(100, Math.round((item.progress || 0) * 100))
+                    );
+                    return (
+                      <div
+                        key={item.downloadId}
+                        className="android-location-card"
+                      >
+                        <div className="android-file-row">
+                          <div className="android-upload-info">
+                            <div className="android-upload-name-wrap">
+                              {item.displayName}
+                            </div>
+                            <div className="android-muted">
+                              {item.errorMessage
+                                ? item.errorMessage
+                                : `${fileSize(
+                                    item.bytesTransferred
+                                  )} / ${fileSize(item.totalBytes)}${
+                                    item.sha256
+                                      ? ` · SHA-256 ${item.sha256.slice(
+                                          0,
+                                          12
+                                        )}…`
+                                      : ""
+                                  }`}
+                            </div>
+                          </div>
+                          <span
+                            className={`android-status-badge${
+                              item.phase === "completed"
+                                ? " installed"
+                                : item.phase === "failed"
+                                ? " error"
+                                : ""
+                            }`}
+                          >
+                            {item.phase}
+                          </span>
+                          {item.phase === "exporting" ||
+                          item.phase === "verifying" ? (
+                            <Button
+                              icon="cross"
+                              onClick={() =>
+                                void downloads.cancel(item.downloadId)
+                              }
+                            >
+                              Cancel
+                            </Button>
+                          ) : null}
+                        </div>
+                        {item.phase === "exporting" ||
+                        item.phase === "verifying" ? (
+                          <div className="android-progress-track">
+                            <div
+                              className="android-progress-fill"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
