@@ -146,3 +146,213 @@ body,
     flex: 1 1 auto;
   }
 }
+
+/* Phase 3H.2 Android game download & SAF export UI */
+.android-game-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  max-width: 920px;
+  width: 100%;
+  box-sizing: border-box;
+  color: var(--base-text, #f4f4f4);
+}
+
+.android-game-loading {
+  align-items: center;
+  justify-content: center;
+  min-height: 240px;
+}
+
+.android-game-hero {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.android-game-cover {
+  width: 220px;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+
+.android-game-meta {
+  flex: 1 1 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.android-game-title {
+  margin: 0;
+  font-size: 22px;
+  line-height: 1.2;
+}
+
+.android-game-subtitle {
+  margin: 0;
+  color: var(--secondary-text, #b8b8b8);
+  line-height: 1.4;
+}
+
+.android-game-status-row,
+.android-game-actions,
+.android-downloads-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.android-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 3px;
+  font-size: 13px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.android-status-badge.installed {
+  color: #8ee58e;
+  border: 1px solid rgba(142, 229, 142, 0.35);
+}
+
+.android-status-badge.update {
+  color: #ffd37a;
+  border: 1px solid rgba(255, 211, 122, 0.35);
+}
+
+.android-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 4px;
+  background: var(--bread-background-color, #1e1e1e);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.android-panel-error {
+  border-color: rgba(250, 92, 92, 0.45);
+}
+
+.android-panel-header,
+.android-panel-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.android-progress-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.android-progress-fill {
+  height: 100%;
+  background: var(--accent, #fa5c5c);
+  transition: width 0.15s ease-out;
+}
+
+.android-upload-list,
+.android-exports-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.android-upload-item,
+.android-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.android-upload-item.selected {
+  border-color: var(--accent, #fa5c5c);
+  background: rgba(250, 92, 92, 0.08);
+}
+
+.android-upload-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.android-upload-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.android-muted {
+  color: var(--secondary-text, #b8b8b8);
+  font-size: 13px;
+}
+
+.android-note {
+  margin: 0;
+  color: var(--secondary-text, #b8b8b8);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.android-error-text {
+  margin: 0;
+  color: #ff8080;
+  font-size: 13px;
+}
+
+.android-sha {
+  word-break: break-all;
+}
+
+.android-export-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.android-downloads-wrapper {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.android-downloads-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: #1a1a1a;
+  flex-shrink: 0;
+}
+
+.android-downloads-upstream {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+

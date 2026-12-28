@@ -28,6 +28,8 @@ const moduleOverrides = new Map([
     path.resolve(webDir, "LoginScreen.tsx"),
   ],
   ["renderer/pages/BrowserPage", path.resolve(webDir, "BrowserPage.tsx")],
+  ["renderer/pages/GamePage", path.resolve(webDir, "GamePage.tsx")],
+  ["renderer/pages/DownloadsPage", path.resolve(webDir, "DownloadsPage.tsx")],
   ["common/os/platform", path.resolve(webDir, "platform.ts")],
   ["common/ipc", path.resolve(webDir, "ipc-types.ts")],
   ["url", path.resolve(webDir, "node-shims/url.ts")],
@@ -58,6 +60,18 @@ const webOverridesPlugin = {
           path: path.resolve(
             __dirname,
             "src/renderer/scenes/HubScene/Sidebar/Search.tsx"
+          ),
+        };
+      }
+      // Allow src/web/DownloadsPage.tsx to wrap the unmodified upstream DownloadsPage
+      if (
+        args.path === "renderer/pages/DownloadsPage" &&
+        args.importer.startsWith(webDir)
+      ) {
+        return {
+          path: path.resolve(
+            __dirname,
+            "src/renderer/pages/DownloadsPage/index.tsx"
           ),
         };
       }

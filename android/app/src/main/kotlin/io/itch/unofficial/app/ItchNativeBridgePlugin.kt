@@ -1137,6 +1137,8 @@ class ItchNativeBridgePlugin : Plugin() {
             ?: "application/octet-stream"
         val expectedSha256 = call.getString("expectedSha256")?.trim()?.takeIf { it.isNotEmpty() }
         val deleteStagedOnSuccess = call.getBoolean("deleteStagedOnSuccess") ?: false
+        val sourceKind = call.getString("sourceKind")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: AndroidDownloadManager.SOURCE_STAGING
 
         runInBackground(call, "downloads.exportToSaf") {
             val snapshot = downloadManager.exportStagedFileToSaf(
@@ -1148,9 +1150,29 @@ class ItchNativeBridgePlugin : Plugin() {
                     mimeType = mimeType,
                     expectedSha256 = expectedSha256,
                     deleteStagedOnSuccess = deleteStagedOnSuccess,
+                    sourceKind = sourceKind,
                 )
             )
             call.resolve(JSObject.fromJSONObject(snapshot.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun downloadListInstalledFiles(call: PluginCall) {
+        val relativeSubdir = call.getString("relativeSubdir")?.trim().orEmpty()
+        runInBackground(call, "downloads.listInstalledFiles") {
+            try {
+                val files = downloadManager.listInstalledFilesJson(relativeSubdir)
+                call.resolve(JSObject().put("ok", true).put("files", files))
+            } catch (ex: IllegalArgumentException) {
+                call.resolve(
+                    JSObject()
+                        .put("ok", false)
+                        .put("files", org.json.JSONArray())
+                        .put("errorCode", AndroidDownloadManager.CODE_INVALID_PATH)
+                        .put("errorMessage", ex.message ?: "Invalid installed files subdirectory.")
+                )
+            }
         }
     }
 

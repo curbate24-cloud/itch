@@ -42,6 +42,7 @@ class AndroidDownloadManager(
     private val clock: () -> Long = System::currentTimeMillis,
     private val bufferSizeBytes: Int = DEFAULT_BUFFER_BYTES,
     private val progressEmitIntervalMs: Long = DEFAULT_PROGRESS_EMIT_INTERVAL_MS,
+    private val installsStore: StagingStore? = null,
 ) {
 
     init {
@@ -66,11 +67,22 @@ class AndroidDownloadManager(
         val availableBytes: Long,
         val totalBytes: Long,
         val stagingPath: String,
+        val installsPath: String = "",
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("availableBytes", availableBytes)
             .put("totalBytes", totalBytes)
             .put("stagingPath", stagingPath)
+            .put("installsPath", installsPath)
+    }
+
+    data class InstalledFileEntry(
+        val relativePath: String,
+        val sizeBytes: Long,
+    ) {
+        fun toJson(): JSONObject = JSONObject()
+            .put("relativePath", relativePath)
+            .put("sizeBytes", sizeBytes)
     }
 
     data class DownloadSnapshot(
@@ -112,6 +124,7 @@ class AndroidDownloadManager(
         val mimeType: String = "application/octet-stream",
         val expectedSha256: String? = null,
         val deleteStagedOnSuccess: Boolean = false,
+        val sourceKind: String = SOURCE_STAGING,
     )
 
     data class RecoveryReport(
@@ -124,6 +137,8 @@ class AndroidDownloadManager(
         fun resolveStagedFile(relativePath: String): StagedFileHandle?
         fun cleanupOrphanedPartFiles(): RecoveryReport
         fun deleteStagedFile(relativePath: String): Boolean
+        fun listFiles(relativeSubdir: String = "", maxEntries: Int = MAX_LISTED_FILES): List<InstalledFileEntry> =
+            emptyList()
     }
 
     data class StagedFileHandle(
@@ -181,6 +196,20 @@ class AndroidDownloadManager(
     }
 
     fun getStorageInfo(): StorageInfo = storageProbe.query()
+
+    fun listInstalledFiles(relativeSubdir: String = ""): List<InstalledFileEntry> {
+        val trimmed = relativeSubdir.trim().trim('/')
+        if (trimmed.isNotEmpty() && !isSafeRelativePath(trimmed)) {
+            throw IllegalArgumentException("Subdirectory path must stay inside app-private installs directory.")
+        }
+        return installsStore?.listFiles(trimmed, MAX_LISTED_FILES) ?: emptyList()
+    }
+
+    fun listInstalledFilesJson(relativeSubdir: String = ""): JSONArray {
+        val arr = JSONArray()
+        listInstalledFiles(relativeSubdir).forEach { arr.put(it.toJson()) }
+        return arr
+    }
 
     fun recoverInterruptedDownloads(): RecoveryReport {
         return try {
@@ -260,14 +289,26 @@ class AndroidDownloadManager(
             )
         }
 
+        val sourceKind = request.sourceKind.trim().ifEmpty { SOURCE_STAGING }
+        if (sourceKind != SOURCE_STAGING && sourceKind != SOURCE_INSTALLS) {
+            return terminalError(
+                downloadId = downloadId,
+                displayName = validName,
+                errorCode = CODE_INVALID_ARGUMENT,
+                errorMessage = "Unsupported export source kind.",
+            )
+        }
+
         if (!isSafeRelativePath(request.stagedRelativePath)) {
             return terminalError(
                 downloadId = downloadId,
                 displayName = validName,
                 errorCode = CODE_INVALID_PATH,
-                errorMessage = "Staged path must stay inside app-private downloads staging directory.",
+                errorMessage = "Source path must stay inside app-private Butler storage.",
             )
         }
+
+        val sourceStore = if (sourceKind == SOURCE_INSTALLS) installsStore else stagingStore
 
         val cancelFlag = AtomicBoolean(false)
         val initial = DownloadSnapshot(
@@ -291,18 +332,26 @@ class AndroidDownloadManager(
         }
         publish(entry, initial)
 
+        if (sourceStore == null) {
+            return fail(
+                entry = entry,
+                errorCode = CODE_STAGED_FILE_MISSING,
+                errorMessage = "Requested app-private storage root is not configured.",
+            )
+        }
+
         val staged = try {
-            stagingStore.resolveStagedFile(request.stagedRelativePath)
+            sourceStore.resolveStagedFile(request.stagedRelativePath)
         } catch (ex: Exception) {
             return fail(
                 entry = entry,
                 errorCode = CODE_INVALID_PATH,
-                errorMessage = ex.message ?: "Could not access staged file.",
+                errorMessage = ex.message ?: "Could not access source file.",
             )
         } ?: return fail(
             entry = entry,
             errorCode = CODE_STAGED_FILE_MISSING,
-            errorMessage = "Staged download file was not found.",
+            errorMessage = "Source download file was not found.",
         )
 
         if (cancelFlag.get()) {
@@ -483,7 +532,7 @@ class AndroidDownloadManager(
             )
         }
 
-        if (request.deleteStagedOnSuccess) {
+        if (request.deleteStagedOnSuccess && sourceKind == SOURCE_STAGING) {
             try {
                 stagingStore.deleteStagedFile(request.stagedRelativePath)
             } catch (_: Exception) {
@@ -634,6 +683,10 @@ class AndroidDownloadManager(
         const val DEFAULT_PROGRESS_EMIT_INTERVAL_MS = 120L
         const val MIN_FREE_HEADROOM_BYTES = 1024L * 1024L // 1 MiB safety buffer
         const val MAX_DOWNLOAD_ID_LENGTH = 128
+        const val MAX_LISTED_FILES = 200
+
+        const val SOURCE_STAGING = "staging"
+        const val SOURCE_INSTALLS = "installs"
 
         const val CODE_INVALID_ARGUMENT = "INVALID_ARGUMENT"
         const val CODE_INVALID_PATH = "INVALID_PATH"
@@ -646,6 +699,10 @@ class AndroidDownloadManager(
 
         fun stagingDir(context: Context): File =
             File(File(context.applicationContext.filesDir, "butler"), "downloads-staging")
+                .apply { mkdirs() }
+
+        fun installsDir(context: Context): File =
+            File(File(context.applicationContext.filesDir, "butler"), "installs")
                 .apply { mkdirs() }
 
         fun validateDownloadId(rawId: String?): String? {
@@ -685,12 +742,14 @@ class AndroidDownloadManager(
             eventSink: EventSink,
         ): AndroidDownloadManager {
             val appContext = context.applicationContext
-            val root = stagingDir(appContext)
+            val stagingRoot = stagingDir(appContext)
+            val installsRoot = installsDir(appContext)
             return AndroidDownloadManager(
-                stagingStore = AndroidStagingStore(root),
+                stagingStore = AndroidStagingStore(stagingRoot),
                 safExporter = AndroidSafExporter(appContext, safManager, safFileOps),
-                storageProbe = AndroidStorageProbe(root),
+                storageProbe = AndroidStorageProbe(stagingRoot, installsRoot),
                 eventSink = eventSink,
+                installsStore = AndroidStagingStore(installsRoot),
             )
         }
     }
@@ -777,23 +836,74 @@ class AndroidDownloadManager(
             }
             return RecoveryReport(removedPartFiles = removed, failedRemovals = failed)
         }
+        override fun listFiles(relativeSubdir: String, maxEntries: Int): List<InstalledFileEntry> {
+            if (!rootDir.exists() || maxEntries <= 0) {
+                return emptyList()
+            }
+            val rootCanonical = rootDir.canonicalFile
+            val prefix = rootCanonical.path.let { if (it.endsWith(File.separator)) it else it + File.separator }
+            val startDir = if (relativeSubdir.isBlank()) {
+                rootCanonical
+            } else {
+                val resolved = resolveConfined(relativeSubdir) ?: return emptyList()
+                if (!resolved.isDirectory) return emptyList()
+                resolved
+            }
+            val results = mutableListOf<InstalledFileEntry>()
+            val stack = ArrayDeque<File>()
+            stack.add(startDir)
+            while (stack.isNotEmpty() && results.size < maxEntries) {
+                val dir = stack.removeFirst()
+                val children = dir.listFiles() ?: continue
+                for (child in children) {
+                    if (results.size >= maxEntries) break
+                    if (isSymlink(child)) continue
+                    val canonical = try {
+                        child.canonicalFile
+                    } catch (_: IOException) {
+                        continue
+                    }
+                    if (!canonical.path.startsWith(prefix)) continue
+                    if (canonical.isDirectory) {
+                        stack.add(canonical)
+                    } else if (canonical.isFile && canonical.canRead()) {
+                        val rel = canonical.path.removePrefix(prefix).replace(File.separatorChar, '/')
+                        if (isSafeRelativePath(rel)) {
+                            results.add(
+                                InstalledFileEntry(
+                                    relativePath = rel,
+                                    sizeBytes = canonical.length().coerceAtLeast(0L),
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            return results.sortedBy { it.relativePath }
+        }
     }
 
-    private class AndroidStorageProbe(private val rootDir: File) : StorageProbe {
+    private class AndroidStorageProbe(
+        private val stagingDir: File,
+        private val installsDir: File,
+    ) : StorageProbe {
         override fun query(): StorageInfo {
             return try {
-                rootDir.mkdirs()
-                val stat = StatFs(rootDir.absolutePath)
+                stagingDir.mkdirs()
+                installsDir.mkdirs()
+                val stat = StatFs(stagingDir.absolutePath)
                 StorageInfo(
                     availableBytes = stat.availableBytes.coerceAtLeast(0L),
                     totalBytes = stat.totalBytes.coerceAtLeast(0L),
-                    stagingPath = rootDir.absolutePath,
+                    stagingPath = stagingDir.absolutePath,
+                    installsPath = installsDir.absolutePath,
                 )
             } catch (_: Exception) {
                 StorageInfo(
                     availableBytes = 0L,
                     totalBytes = 0L,
-                    stagingPath = rootDir.absolutePath,
+                    stagingPath = stagingDir.absolutePath,
+                    installsPath = installsDir.absolutePath,
                 )
             }
         }

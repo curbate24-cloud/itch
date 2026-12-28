@@ -1,11 +1,30 @@
 import { actions } from "common/actions";
-import type { Download, DownloadProgress, InstallEvent } from "common/butlerd/messages";
+import {
+  DownloadReason,
+  type Build,
+  type Cave,
+  type CaveSummary,
+  type CheckUpdateResult,
+  type Download,
+  type DownloadProgress,
+  type Game,
+  type GameUpdate,
+  type GameUpdateChoice,
+  type InstallEvent,
+  type InstallGetUploadsResult,
+  type InstallLocationSummary,
+  type InstallQueueResult,
+  type Upload,
+} from "common/butlerd/messages";
+import groupIdBy from "common/helpers/group-id-by";
+import indexById from "common/helpers/index-by-id";
 import type { Store } from "common/types";
 import { Watcher } from "common/util/watcher";
 import { ButlerUnavailableError } from "../errors";
 import {
   androidBridge,
   isAndroidNative,
+  type AndroidStorageInfo,
   type ButlerNotificationEvent,
 } from "../native-bridge";
 import {
@@ -14,6 +33,8 @@ import {
   isSessionExpiredError,
 } from "../session-lifecycle";
 
+export const ANDROID_DEFAULT_INSTALL_LOCATION_ID = "android-default";
+
 export interface DownloadReactorDeps {
   isNativeAndroid: () => boolean;
   butlerdCall: <T = any>(
@@ -21,11 +42,14 @@ export interface DownloadReactorDeps {
     params?: Record<string, unknown>,
     options?: { requestId?: string; timeoutMs?: number }
   ) => Promise<T>;
-  butlerCancel: (requestId: string) => Promise<{ cancelled: boolean; requestId: string }>;
+  butlerCancel: (
+    requestId: string
+  ) => Promise<{ cancelled: boolean; requestId: string }>;
   addNotificationListener: (
     listener: (event: ButlerNotificationEvent) => void
   ) => Promise<{ remove: () => Promise<void> }>;
   createRequestId: () => string;
+  getStorageInfo?: () => Promise<AndroidStorageInfo>;
 }
 
 const defaultDeps: DownloadReactorDeps = {
@@ -37,10 +61,17 @@ const defaultDeps: DownloadReactorDeps = {
     androidBridge.addButlerNotificationListener(listener),
   createRequestId: () =>
     `android-downloads-drive-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  getStorageInfo: () => androidBridge.getDownloadStorageInfo(),
 };
 
 let activeDriveRequestId: string | null = null;
 let driveStartingOrRunning = false;
+let cachedInstallLocation: {
+  epoch: number;
+  locationId: string;
+  installsPath: string;
+  stagingPath: string;
+} | null = null;
 
 function isCancelledError(err: unknown): boolean {
   if (!err || typeof err !== "object") {
@@ -50,11 +81,19 @@ function isCancelledError(err: unknown): boolean {
   return code === "BUTLER_CANCELLED" || code === "CANCELLED";
 }
 
+function isContentUri(value: string): boolean {
+  return value.trim().toLowerCase().startsWith("content://");
+}
+
 function canApplyAuthenticatedResult(store: Store, epoch: number): boolean {
   return isEpochCurrent(epoch) && store.getState().profile.profile !== null;
 }
 
-function handleExpiredIfNeeded(store: Store, err: unknown, epoch: number): boolean {
+function handleExpiredIfNeeded(
+  store: Store,
+  err: unknown,
+  epoch: number
+): boolean {
   if (!isEpochCurrent(epoch) || !isSessionExpiredError(err)) {
     return false;
   }
@@ -65,6 +104,90 @@ function handleExpiredIfNeeded(store: Store, err: unknown, epoch: number): boole
   );
   store.dispatch(actions.requestLogout({}));
   return true;
+}
+
+/**
+ * Ensures Butler has an app-private POSIX install location registered.
+ * Strictly rejects `content://` SAF URIs because `libbutler.so` requires a real
+ * filesystem directory path.
+ */
+export async function ensureAndroidInstallLocation(
+  _store: Store,
+  deps: DownloadReactorDeps = defaultDeps
+): Promise<{
+  locationId: string;
+  installsPath: string;
+  stagingPath: string;
+}> {
+  const epoch = getAuthEpoch();
+  if (cachedInstallLocation && cachedInstallLocation.epoch === epoch) {
+    return {
+      locationId: cachedInstallLocation.locationId,
+      installsPath: cachedInstallLocation.installsPath,
+      stagingPath: cachedInstallLocation.stagingPath,
+    };
+  }
+
+  const probe = deps.getStorageInfo ?? defaultDeps.getStorageInfo!;
+  const storage = await probe();
+  const installsPath = (storage.installsPath || "").trim();
+  const stagingPath = (storage.stagingPath || "").trim();
+
+  if (!installsPath || isContentUri(installsPath)) {
+    throw new Error(
+      "App-private POSIX install directory is unavailable (SAF content:// URIs cannot be passed to Butler)."
+    );
+  }
+  if (!stagingPath || isContentUri(stagingPath)) {
+    throw new Error(
+      "App-private POSIX staging directory is unavailable (SAF content:// URIs cannot be passed to Butler)."
+    );
+  }
+
+  const listed = await deps.butlerdCall<{
+    installLocations?: InstallLocationSummary[];
+  }>("Install.Locations.List", {});
+  const locations = Array.isArray(listed?.installLocations)
+    ? listed.installLocations
+    : [];
+
+  let existing = locations.find(
+    (loc) =>
+      loc.id === ANDROID_DEFAULT_INSTALL_LOCATION_ID ||
+      loc.path === installsPath
+  );
+  if (!existing) {
+    const added = await deps.butlerdCall<{
+      installLocation?: InstallLocationSummary;
+    }>("Install.Locations.Add", {
+      id: ANDROID_DEFAULT_INSTALL_LOCATION_ID,
+      path: installsPath,
+    });
+    existing = added?.installLocation ?? {
+      id: ANDROID_DEFAULT_INSTALL_LOCATION_ID,
+      path: installsPath,
+      sizeInfo: {
+        installedSize: 0,
+        freeSize: storage.availableBytes,
+        totalSize: storage.totalBytes,
+      },
+    };
+  }
+
+  const resolved = {
+    epoch,
+    locationId: existing.id || ANDROID_DEFAULT_INSTALL_LOCATION_ID,
+    installsPath,
+    stagingPath,
+  };
+  if (isEpochCurrent(epoch)) {
+    cachedInstallLocation = resolved;
+  }
+  return {
+    locationId: resolved.locationId,
+    installsPath: resolved.installsPath,
+    stagingPath: resolved.stagingPath,
+  };
 }
 
 export async function refreshAndroidDownloads(
@@ -108,6 +231,285 @@ export async function refreshAndroidDownloads(
   }
 }
 
+export async function refreshAndroidCaves(
+  store: Store,
+  deps: DownloadReactorDeps = defaultDeps
+): Promise<void> {
+  const epoch = getAuthEpoch();
+  if (!deps.isNativeAndroid()) {
+    return;
+  }
+  if (!store.getState().setup.done || !store.getState().profile.profile) {
+    return;
+  }
+  try {
+    const allCaves: Cave[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const res = await deps.butlerdCall<{
+        items?: Cave[];
+        nextCursor?: string;
+      }>("Fetch.Caves", cursor ? { cursor } : {});
+      if (!canApplyAuthenticatedResult(store, epoch)) {
+        return;
+      }
+      if (Array.isArray(res?.items)) {
+        allCaves.push(...res.items);
+      }
+      if (!res?.nextCursor) {
+        break;
+      }
+      cursor = res.nextCursor;
+    }
+    if (!canApplyAuthenticatedResult(store, epoch)) {
+      return;
+    }
+    // Only mark caves with stats.installedAt as installed in commons state.
+    const installedSummaries: CaveSummary[] = allCaves
+      .filter((cave) => Boolean(cave?.id && cave?.game?.id && cave.stats?.installedAt))
+      .map((cave) => ({
+        id: cave.id,
+        gameId: cave.game.id,
+        lastTouchedAt: cave.stats?.lastTouchedAt,
+        secondsRun: cave.stats?.secondsRun ?? 0,
+        installedSize: cave.installInfo?.installedSize ?? 0,
+        localSecondsRun: cave.stats?.localSecondsRun,
+        localLastRunAt: cave.stats?.localLastRunAt,
+        interaction: cave.interaction,
+      }));
+    store.dispatch(
+      actions.commonsUpdated({
+        caves: indexById(installedSummaries),
+        caveIdsByGameId: groupIdBy(installedSummaries, "gameId"),
+      })
+    );
+  } catch (err: any) {
+    if (!isEpochCurrent(epoch)) {
+      return;
+    }
+    if (handleExpiredIfNeeded(store, err, epoch)) {
+      return;
+    }
+    store.dispatch(
+      actions.statusMessage({
+        message: err?.message || "Could not refresh installed games.",
+      })
+    );
+  }
+}
+
+export interface QueueAndroidInstallParams {
+  game: Game;
+  uploadId?: number;
+  upload?: Upload;
+  build?: Build;
+  caveId?: string;
+  reason?: DownloadReason;
+}
+
+export interface QueueAndroidInstallOutcome {
+  ok: boolean;
+  result?: InstallQueueResult;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export async function queueAndroidGameInstall(
+  store: Store,
+  params: QueueAndroidInstallParams,
+  deps: DownloadReactorDeps = defaultDeps
+): Promise<QueueAndroidInstallOutcome> {
+  const epoch = getAuthEpoch();
+  if (!deps.isNativeAndroid()) {
+    const err = new ButlerUnavailableError("Install.Queue");
+    store.dispatch(actions.statusMessage({ message: err.message }));
+    return {
+      ok: false,
+      errorCode: "BUTLER_UNAVAILABLE",
+      errorMessage: err.message,
+    };
+  }
+  const rs = store.getState();
+  if (!rs.setup.done || !rs.profile.profile) {
+    return {
+      ok: false,
+      errorCode: "UNAUTHENTICATED",
+      errorMessage: "Sign in to itch.io before downloading games.",
+    };
+  }
+
+  try {
+    const loc = await ensureAndroidInstallLocation(store, deps);
+    if (!canApplyAuthenticatedResult(store, epoch)) {
+      return { ok: false, errorCode: "SESSION_CHANGED" };
+    }
+
+    let chosenUpload: Upload | undefined = params.upload;
+    if (!chosenUpload && !params.caveId) {
+      const uploadsRes = await deps.butlerdCall<InstallGetUploadsResult>(
+        "Install.GetUploads",
+        {
+          gameId: params.game.id,
+          profileId: rs.profile.profile.id,
+        }
+      );
+      if (!canApplyAuthenticatedResult(store, epoch)) {
+        return { ok: false, errorCode: "SESSION_CHANGED" };
+      }
+      const compatible = Array.isArray(uploadsRes?.uploads)
+        ? uploadsRes.uploads
+        : [];
+      const incompatible = Array.isArray(uploadsRes?.incompatibleUploads)
+        ? uploadsRes.incompatibleUploads
+        : [];
+      if (params.uploadId !== undefined) {
+        chosenUpload =
+          compatible.find((u) => u.id === params.uploadId) ??
+          incompatible.find((u) => u.id === params.uploadId);
+      } else {
+        chosenUpload = compatible[0] ?? incompatible[0];
+      }
+      if (!chosenUpload) {
+        const message = "No downloadable uploads were found for this game.";
+        store.dispatch(actions.statusMessage({ message }));
+        return {
+          ok: false,
+          errorCode: "NO_UPLOADS",
+          errorMessage: message,
+        };
+      }
+    }
+
+    const queueParams: Record<string, unknown> = {
+      reason:
+        params.reason ??
+        (params.caveId ? DownloadReason.Update : DownloadReason.Install),
+      game: params.game,
+      ignoreInstallers: true,
+      stagingFolder: loc.stagingPath,
+      queueDownload: true,
+      profileId: rs.profile.profile.id,
+    };
+    if (params.caveId) {
+      queueParams.caveId = params.caveId;
+    } else {
+      queueParams.installLocationId = loc.locationId;
+    }
+    if (chosenUpload) {
+      queueParams.upload = chosenUpload;
+    }
+    if (params.build) {
+      queueParams.build = params.build;
+    }
+
+    const result = await deps.butlerdCall<InstallQueueResult>(
+      "Install.Queue",
+      queueParams
+    );
+    if (!canApplyAuthenticatedResult(store, epoch)) {
+      return { ok: false, errorCode: "SESSION_CHANGED" };
+    }
+
+    store.dispatch(actions.downloadQueued({ item: result }));
+    store.dispatch(actions.setDownloadsPaused({ paused: false }));
+    await refreshAndroidDownloads(store, deps);
+    return { ok: true, result };
+  } catch (err: any) {
+    if (!isEpochCurrent(epoch)) {
+      return { ok: false, errorCode: "SESSION_CHANGED" };
+    }
+    if (handleExpiredIfNeeded(store, err, epoch)) {
+      return { ok: false, errorCode: "SESSION_EXPIRED" };
+    }
+    const message = err?.message || "Could not queue game download.";
+    store.dispatch(actions.statusMessage({ message }));
+    return {
+      ok: false,
+      errorCode: err?.code || "INSTALL_QUEUE_FAILED",
+      errorMessage: message,
+    };
+  }
+}
+
+export async function checkAndroidGameUpdates(
+  store: Store,
+  deps: DownloadReactorDeps = defaultDeps
+): Promise<void> {
+  const epoch = getAuthEpoch();
+  if (!deps.isNativeAndroid()) {
+    const err = new ButlerUnavailableError("CheckUpdate");
+    store.dispatch(actions.statusMessage({ message: err.message }));
+    return;
+  }
+  if (!store.getState().setup.done || !store.getState().profile.profile) {
+    return;
+  }
+
+  let listenerHandle: { remove: () => Promise<void> } | null = null;
+  store.dispatch(actions.gameUpdateCheckStatus({ checking: true, progress: 0 }));
+  try {
+    listenerHandle = await deps.addNotificationListener((event) => {
+      if (!canApplyAuthenticatedResult(store, epoch)) {
+        return;
+      }
+      if (event.method === "GameUpdateAvailable") {
+        const update = (event.params as { update?: GameUpdate } | undefined)
+          ?.update;
+        if (update?.caveId) {
+          store.dispatch(actions.gameUpdateAvailable({ update }));
+        }
+      }
+    });
+
+    const res = await deps.butlerdCall<CheckUpdateResult>("CheckUpdate", {});
+    if (!canApplyAuthenticatedResult(store, epoch)) {
+      return;
+    }
+    const updates = Array.isArray(res?.updates) ? res.updates : [];
+    for (const update of updates) {
+      if (update?.caveId) {
+        store.dispatch(actions.gameUpdateAvailable({ update }));
+      }
+    }
+  } catch (err: any) {
+    if (isEpochCurrent(epoch) && !handleExpiredIfNeeded(store, err, epoch)) {
+      store.dispatch(
+        actions.statusMessage({
+          message: err?.message || "Could not check for game updates.",
+        })
+      );
+    }
+  } finally {
+    if (listenerHandle) {
+      listenerHandle.remove().catch(() => {});
+    }
+    if (isEpochCurrent(epoch)) {
+      store.dispatch(
+        actions.gameUpdateCheckStatus({ checking: false, progress: -1 })
+      );
+    }
+  }
+}
+
+export async function queueAndroidGameUpdate(
+  store: Store,
+  update: GameUpdate,
+  choice: GameUpdateChoice,
+  deps: DownloadReactorDeps = defaultDeps
+): Promise<QueueAndroidInstallOutcome> {
+  return queueAndroidGameInstall(
+    store,
+    {
+      game: update.game,
+      caveId: update.caveId,
+      upload: choice.upload,
+      build: choice.build,
+      reason: DownloadReason.Update,
+    },
+    deps
+  );
+}
+
 export async function cancelAndroidDownloadsDrive(
   deps: DownloadReactorDeps = defaultDeps
 ): Promise<void> {
@@ -128,9 +530,19 @@ export async function resetDownloadsOnLogout(
   store: Store,
   deps: DownloadReactorDeps = defaultDeps
 ): Promise<void> {
+  cachedInstallLocation = null;
   await cancelAndroidDownloadsDrive(deps);
   store.dispatch(actions.setDownloadsPaused({ paused: true }));
   store.dispatch(actions.downloadsListed({ downloads: [] }));
+  store.dispatch(
+    actions.commonsUpdated({
+      caves: {},
+      caveIdsByGameId: {},
+    })
+  );
+  store.dispatch(
+    actions.gameUpdateCheckStatus({ checking: false, progress: -1 })
+  );
 }
 
 async function pollDrive(
@@ -175,6 +587,8 @@ async function pollDrive(
           break;
         case "Downloads.Drive.Finished": {
           void refreshAndroidDownloads(store, deps);
+          // Only mark a game installed after Butler finishes and verifies it.
+          void refreshAndroidCaves(store, deps);
           if (params.download) {
             store.dispatch(
               actions.downloadEnded({
@@ -240,6 +654,51 @@ export function registerAndroidDownloadReactors(
 
   watcher.on(actions.setDownloadsPaused, async (store) => {
     await pollDrive(store, deps);
+  });
+
+  watcher.on(actions.queueGame, async (store, action) => {
+    await queueAndroidGameInstall(
+      store,
+      {
+        game: action.payload.game,
+        caveId: action.payload.caveId,
+        uploadId: action.payload.uploadId,
+      },
+      deps
+    );
+  });
+
+  watcher.on(actions.queueGameInstall, async (store, action) => {
+    await queueAndroidGameInstall(
+      store,
+      {
+        game: action.payload.game,
+        uploadId: action.payload.uploadId,
+      },
+      deps
+    );
+  });
+
+  watcher.on(actions.checkForGameUpdates, async (store) => {
+    await checkAndroidGameUpdates(store, deps);
+  });
+
+  watcher.on(actions.queueGameUpdate, async (store, action) => {
+    await queueAndroidGameUpdate(
+      store,
+      action.payload.update,
+      action.payload.choice,
+      deps
+    );
+  });
+
+  watcher.on(actions.queueAllGameUpdates, async (store) => {
+    const updates = Object.values(store.getState().gameUpdates?.updates ?? {});
+    for (const update of updates) {
+      if (update.direct && update.choices.length > 0) {
+        await queueAndroidGameUpdate(store, update, update.choices[0], deps);
+      }
+    }
   });
 
   watcher.on(actions.prioritizeDownload, async (store, action) => {
@@ -356,4 +815,5 @@ export function registerAndroidDownloadReactors(
 export function resetDownloadReactorStateForTests(): void {
   activeDriveRequestId = null;
   driveStartingOrRunning = false;
+  cachedInstallLocation = null;
 }

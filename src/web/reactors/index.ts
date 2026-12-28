@@ -10,6 +10,7 @@ import {
 import { androidBridge, isAndroidNative } from "web/native-bridge";
 import { advanceAuthEpoch } from "web/session-lifecycle";
 import {
+  refreshAndroidCaves,
   refreshAndroidDownloads,
   registerAndroidDownloadReactors,
   resetDownloadsOnLogout,
@@ -348,11 +349,6 @@ function registerUnsupportedNativeReactors(watcher: Watcher) {
     store.dispatch(actions.statusMessage({ message: err.message }));
   });
 
-  watcher.on(actions.checkForGameUpdates, async (store) => {
-    const err = new ButlerUnavailableError("CheckUpdate");
-    store.dispatch(actions.statusMessage({ message: err.message }));
-  });
-
   watcher.on(actions.clearBrowsingDataRequest, async (store) => {
     const err = new UnsupportedInBrowserError(
       "actions.clearBrowsingDataRequest",
@@ -378,6 +374,7 @@ function registerAuthReactors(watcher: Watcher) {
   watcher.on(actions.loginSucceeded, async (store) => {
     if (isAndroidNative()) {
       void refreshAndroidDownloads(store);
+      void refreshAndroidCaves(store);
     }
   });
 

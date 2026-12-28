@@ -12,6 +12,8 @@ import {
   androidBridge,
   isAndroidNative,
   type AndroidDownloadSnapshot,
+  type AndroidInstalledFile,
+  type AndroidListInstalledFilesResult,
   type AndroidStorageInfo,
   type DownloadExportToSafOptions,
   type DownloadPhase,
@@ -50,6 +52,8 @@ import * as qs from "./node-shims/querystring";
 
 export type {
   AndroidDownloadSnapshot,
+  AndroidInstalledFile,
+  AndroidListInstalledFilesResult,
   AndroidStorageInfo,
   DownloadExportToSafOptions,
   DownloadPhase,
@@ -494,6 +498,18 @@ export const downloads = {
     throw new UnsupportedInBrowserError(
       "downloads.exportToSaf",
       "requires native Android staging-to-SAF download bridge"
+    );
+  },
+
+  listInstalledFiles: async (
+    relativeSubdir?: string
+  ): Promise<AndroidListInstalledFilesResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.listInstalledAndroidFiles(relativeSubdir);
+    }
+    throw new UnsupportedInBrowserError(
+      "downloads.listInstalledFiles",
+      "requires native Android app-private installs bridge"
     );
   },
 

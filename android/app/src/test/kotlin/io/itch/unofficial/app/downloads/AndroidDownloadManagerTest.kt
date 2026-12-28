@@ -581,4 +581,188 @@ class AndroidDownloadManagerTest {
         assertEquals(2, manager.clearFinished())
         assertEquals(0, manager.listDownloads().size)
     }
+
+    @Test
+    fun exportFromInstalls_verifiesSha256AndNeverDeletesInstalledFile() {
+        val tempRoot = Files.createTempDirectory("itch-installs-test").toFile()
+        try {
+            val stagingDir = File(tempRoot, "downloads-staging").apply { mkdirs() }
+            val installsDir = File(tempRoot, "installs").apply { mkdirs() }
+            val gameDir = File(installsDir, "game-42").apply { mkdirs() }
+            val payload = "verified-installed-game-bytes".repeat(64).toByteArray()
+            val expectedSha = sha256Hex(payload)
+            File(gameDir, "data.bin").writeBytes(payload)
+
+            val stagingStore = AndroidDownloadManager.AndroidStagingStore(stagingDir)
+            val installsStore = AndroidDownloadManager.AndroidStagingStore(installsDir)
+            val exporter = object : AndroidDownloadManager.SafExporter {
+                override fun exportStream(
+                    treeUri: String,
+                    destinationName: String,
+                    mimeType: String,
+                    input: InputStream,
+                    bufferSize: Int,
+                    expectedSha256: String?,
+                    isCancelled: () -> Boolean,
+                    onProgress: (bytesCopied: Long) -> Unit,
+                ): AndroidDownloadManager.SafExportOutcome {
+                    val (cancelled, copied, sha) = copyStreamWithDigest(input, bufferSize, isCancelled, onProgress)
+                    assertFalse(cancelled)
+                    return AndroidDownloadManager.SafExportOutcome(
+                        ok = true,
+                        bytesCopied = copied,
+                        sha256 = sha,
+                        destinationUri = "$treeUri/data.bin",
+                    )
+                }
+            }
+
+            val manager = AndroidDownloadManager(
+                stagingStore = stagingStore,
+                safExporter = exporter,
+                storageProbe = FakeStorageProbe(),
+                installsStore = installsStore,
+            )
+
+            val result = manager.exportStagedFileToSaf(
+                AndroidDownloadManager.ExportRequest(
+                    downloadId = "exp-install-1",
+                    stagedRelativePath = "game-42/data.bin",
+                    treeUri = "content://example/tree/games",
+                    destinationName = "data.bin",
+                    expectedSha256 = expectedSha,
+                    deleteStagedOnSuccess = true,
+                    sourceKind = AndroidDownloadManager.SOURCE_INSTALLS,
+                )
+            )
+            assertEquals(AndroidDownloadManager.DownloadPhase.COMPLETED, result.phase)
+            assertEquals(expectedSha, result.sha256)
+            assertTrue("Installed file must never be deleted on SAF export", File(gameDir, "data.bin").isFile)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportWithUnknownSourceKind_failsWithInvalidArgument() {
+        val staging = InMemoryStagingStore(mutableMapOf("g/a.zip" to byteArrayOf(1, 2, 3)))
+        val unusedExporter = object : AndroidDownloadManager.SafExporter {
+            override fun exportStream(
+                treeUri: String,
+                destinationName: String,
+                mimeType: String,
+                input: InputStream,
+                bufferSize: Int,
+                expectedSha256: String?,
+                isCancelled: () -> Boolean,
+                onProgress: (bytesCopied: Long) -> Unit,
+            ): AndroidDownloadManager.SafExportOutcome {
+                throw AssertionError("Exporter must not run for invalid sourceKind")
+            }
+        }
+        val manager = AndroidDownloadManager(staging, unusedExporter, FakeStorageProbe())
+
+        val result = manager.exportStagedFileToSaf(
+            AndroidDownloadManager.ExportRequest(
+                downloadId = "exp-bad-kind",
+                stagedRelativePath = "g/a.zip",
+                treeUri = "content://example/tree/games",
+                destinationName = "a.zip",
+                sourceKind = "sdcard",
+            )
+        )
+        assertEquals(AndroidDownloadManager.DownloadPhase.FAILED, result.phase)
+        assertEquals(AndroidDownloadManager.CODE_INVALID_ARGUMENT, result.errorCode)
+    }
+
+    @Test
+    fun listInstalledFiles_confinesToSubdirAndRejectsTraversal() {
+        val tempRoot = Files.createTempDirectory("itch-list-test").toFile()
+        try {
+            val stagingDir = File(tempRoot, "downloads-staging").apply { mkdirs() }
+            val installsDir = File(tempRoot, "installs").apply { mkdirs() }
+            val gameA = File(installsDir, "game-a").apply { mkdirs() }
+            val gameB = File(installsDir, "game-b").apply { mkdirs() }
+            File(gameA, "readme.txt").writeText("hello")
+            File(File(gameA, "assets").apply { mkdirs() }, "icon.png").writeBytes(byteArrayOf(1, 2, 3, 4))
+            File(gameB, "other.bin").writeBytes(byteArrayOf(9))
+
+            val outsideFile = File(tempRoot, "secret.txt").apply { writeText("nope") }
+            val linkTarget = File(gameA, "escape.txt")
+            try {
+                Files.createSymbolicLink(linkTarget.toPath(), outsideFile.toPath())
+            } catch (_: UnsupportedOperationException) {
+                // Skip symlink creation only on filesystems without symlink support.
+            }
+
+            val manager = AndroidDownloadManager(
+                stagingStore = AndroidDownloadManager.AndroidStagingStore(stagingDir),
+                safExporter = object : AndroidDownloadManager.SafExporter {
+                    override fun exportStream(
+                        treeUri: String,
+                        destinationName: String,
+                        mimeType: String,
+                        input: InputStream,
+                        bufferSize: Int,
+                        expectedSha256: String?,
+                        isCancelled: () -> Boolean,
+                        onProgress: (bytesCopied: Long) -> Unit,
+                    ): AndroidDownloadManager.SafExportOutcome =
+                        throw AssertionError("Exporter not used")
+                },
+                storageProbe = FakeStorageProbe(),
+                installsStore = AndroidDownloadManager.AndroidStagingStore(installsDir),
+            )
+
+            val listed = manager.listInstalledFiles("game-a")
+            val paths = listed.map { it.relativePath }
+            assertEquals(listOf("game-a/assets/icon.png", "game-a/readme.txt"), paths)
+            assertFalse(paths.any { it.contains("escape") || it.contains("secret") || it.contains("game-b") })
+
+            val rejected = try {
+                manager.listInstalledFiles("../downloads-staging")
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            assertTrue("Traversal subdir must be rejected", rejected)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportToSaf_whenFileExists_preservesExistingErrorCode() {
+        val payload = byteArrayOf(1, 2, 3, 4)
+        val staging = InMemoryStagingStore(mutableMapOf("g/dup.zip" to payload))
+        val exporter = object : AndroidDownloadManager.SafExporter {
+            override fun exportStream(
+                treeUri: String,
+                destinationName: String,
+                mimeType: String,
+                input: InputStream,
+                bufferSize: Int,
+                expectedSha256: String?,
+                isCancelled: () -> Boolean,
+                onProgress: (bytesCopied: Long) -> Unit,
+            ): AndroidDownloadManager.SafExportOutcome =
+                AndroidDownloadManager.SafExportOutcome(
+                    ok = false,
+                    errorCode = SafFileOperations.CODE_FILE_EXISTS,
+                    errorMessage = "Destination file already exists.",
+                )
+        }
+        val manager = AndroidDownloadManager(staging, exporter, FakeStorageProbe())
+
+        val result = manager.exportStagedFileToSaf(
+            AndroidDownloadManager.ExportRequest(
+                downloadId = "exp-exists",
+                stagedRelativePath = "g/dup.zip",
+                treeUri = "content://example/tree/games",
+                destinationName = "dup.zip",
+            )
+        )
+        assertEquals(AndroidDownloadManager.DownloadPhase.FAILED, result.phase)
+        assertEquals(SafFileOperations.CODE_FILE_EXISTS, result.errorCode)
+    }
 }

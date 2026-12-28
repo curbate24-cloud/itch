@@ -5,12 +5,6 @@ on:
     branches: ["main", "master"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      run_emulator_tests:
-        description: "Run instrumentation tests on an ARM64 Linux runner emulator (optional, slower)"
-        type: boolean
-        required: false
-        default: false
 
 permissions:
   contents: read
@@ -91,11 +85,11 @@ jobs:
       - name: Setup Gradle caching
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Prepare Gradle wrapper and Phase 3H.1 output directories
+      - name: Prepare Gradle wrapper and Phase 3H.2 output directories
         working-directory: android
         run: |
           chmod +x gradlew
-          mkdir -p oauth-phase-3h1-logs oauth-phase-3h1-apks
+          mkdir -p oauth-phase-3h2-logs oauth-phase-3h2-apks
 
       - name: Compile debug Kotlin sources (OAuth disabled by default)
         id: compile_kotlin
@@ -103,7 +97,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugKotlin --no-daemon 2>&1 | tee oauth-phase-3h1-logs/01-compileDebugKotlin.log
+          ./gradlew :app:compileDebugKotlin --no-daemon 2>&1 | tee oauth-phase-3h2-logs/01-compileDebugKotlin.log
 
       - name: Verify release BuildConfig cannot enable live OAuth even with opt-in property
         id: verify_release_disabled
@@ -112,9 +106,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:generateReleaseBuildConfig -PenableLiveOAuthDebug=true --no-daemon 2>&1 | tee oauth-phase-3h1-logs/02-generateReleaseBuildConfig.log
+          ./gradlew :app:generateReleaseBuildConfig -PenableLiveOAuthDebug=true --no-daemon 2>&1 | tee oauth-phase-3h2-logs/02-generateReleaseBuildConfig.log
           BC="app/build/generated/source/buildConfig/release/io/itch/unofficial/app/BuildConfig.java"
-          cat "$BC" | tee -a oauth-phase-3h1-logs/02-generateReleaseBuildConfig.log
+          cat "$BC" | tee -a oauth-phase-3h2-logs/02-generateReleaseBuildConfig.log
           grep -Eq 'public static final boolean ENABLE_LIVE_OAUTH = false;' "$BC"
           grep -Eq 'public static final boolean DEBUG = false;' "$BC"
 
@@ -125,7 +119,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugUnitTestKotlin --no-daemon 2>&1 | tee oauth-phase-3h1-logs/03-compileDebugUnitTestKotlin.log
+          ./gradlew :app:compileDebugUnitTestKotlin --no-daemon 2>&1 | tee oauth-phase-3h2-logs/03-compileDebugUnitTestKotlin.log
 
       - name: Run all debug JVM unit tests (OAuth, Butler, downloads, session lifecycle)
         id: unit_tests
@@ -134,21 +128,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:testDebugUnitTest --no-daemon 2>&1 | tee oauth-phase-3h1-logs/04-testDebugUnitTest.log
+          ./gradlew :app:testDebugUnitTest --no-daemon 2>&1 | tee oauth-phase-3h2-logs/04-testDebugUnitTest.log
 
-      # Note: `android/app/build.gradle` sets `abiFilters "arm64-v8a"` because bundled `libbutler.so`
-      # is ARM64-only. Standard `ubuntu-latest` (x86_64) runners cannot run `arm64-v8a`-only APKs
-      # (`INSTALL_FAILED_NO_MATCHING_ABIS`). Instrumentation tests are always compiled and packaged
-      # into `app-debug-androidTest.apk`, and can optionally be run via the `android-emulator-tests`
-      # job below on an ARM64 runner (`workflow_dispatch` -> `run_emulator_tests: true`).
-      - name: Compile debug androidTest Kotlin sources (compilation only)
+      - name: Compile debug androidTest Kotlin sources
         id: compile_android_test
         if: ${{ !cancelled() && steps.compile_kotlin.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon 2>&1 | tee oauth-phase-3h1-logs/05-compileDebugAndroidTestKotlin.log
+          ./gradlew :app:compileDebugAndroidTestKotlin --no-daemon 2>&1 | tee oauth-phase-3h2-logs/05-compileDebugAndroidTestKotlin.log
 
       - name: Run Android Lint (debug)
         id: lint_debug
@@ -157,92 +146,143 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:lintDebug --no-daemon 2>&1 | tee oauth-phase-3h1-logs/06-lintDebug.log
+          ./gradlew :app:lintDebug --no-daemon 2>&1 | tee oauth-phase-3h2-logs/06-lintDebug.log
 
-      - name: Build normal debug APK (OAuth disabled) and androidTest APK
+      - name: Build normal arm64-v8a debug APK (OAuth disabled) and androidTest APK
         id: assemble_disabled
         if: ${{ !cancelled() && steps.compile_kotlin.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3h1-logs/07-assembleDebug-oauth-disabled.log
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3h2-logs/07-assembleDebug-oauth-disabled.log
           BC="app/build/generated/source/buildConfig/debug/io/itch/unofficial/app/BuildConfig.java"
           grep -Eq 'public static final boolean ENABLE_LIVE_OAUTH = false;' "$BC"
-          cp app/build/outputs/apk/debug/app-debug.apk oauth-phase-3h1-apks/itch-android-debug-oauth-disabled.apk
-          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk oauth-phase-3h1-apks/app-debug-androidTest.apk
+          cp app/build/outputs/apk/debug/app-debug.apk oauth-phase-3h2-apks/itch-android-debug-oauth-disabled.apk
+          cp app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk oauth-phase-3h2-apks/app-debug-androidTest.apk
 
-      - name: Build OAuth-enabled debug APK (explicit opt-in -PenableLiveOAuthDebug=true)
+      - name: Build OAuth-enabled arm64-v8a debug APK (explicit opt-in -PenableLiveOAuthDebug=true)
         id: assemble_enabled
         if: ${{ !cancelled() && steps.compile_kotlin.outcome == 'success' }}
         working-directory: android
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew :app:assembleDebug -PenableLiveOAuthDebug=true -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3h1-logs/08-assembleDebug-oauth-enabled.log
+          ./gradlew :app:assembleDebug -PenableLiveOAuthDebug=true -PrequireButlerBinary=true --no-daemon 2>&1 | tee oauth-phase-3h2-logs/08-assembleDebug-oauth-enabled.log
           BC="app/build/generated/source/buildConfig/debug/io/itch/unofficial/app/BuildConfig.java"
           grep -Eq 'public static final boolean ENABLE_LIVE_OAUTH = true;' "$BC"
-          cp app/build/outputs/apk/debug/app-debug.apk oauth-phase-3h1-apks/itch-android-debug-oauth-enabled.apk
-          ls -la oauth-phase-3h1-apks | tee oauth-phase-3h1-logs/09-apk-checksums.log
-          sha256sum oauth-phase-3h1-apks/*.apk | tee -a oauth-phase-3h1-logs/09-apk-checksums.log
+          cp app/build/outputs/apk/debug/app-debug.apk oauth-phase-3h2-apks/itch-android-debug-oauth-enabled.apk
+          ls -la oauth-phase-3h2-apks | tee oauth-phase-3h2-logs/09-apk-checksums.log
+          sha256sum oauth-phase-3h2-apks/*.apk | tee -a oauth-phase-3h2-logs/09-apk-checksums.log
 
-      - name: Upload Phase 3H.1 APKs, JUnit XML, lint reports, and Gradle logs
+      - name: Upload Phase 3H.2 APKs, JUnit XML, lint reports, and Gradle logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: itch-android-phase-3h1
+          name: itch-android-phase-3h2
           path: |
-            android/oauth-phase-3h1-apks/**
+            android/oauth-phase-3h2-apks/**
             android/app/build/test-results/testDebugUnitTest/**
             android/app/build/reports/tests/testDebugUnitTest/**
             android/app/build/reports/lint-results-debug.*
-            android/oauth-phase-3h1-logs/**
+            android/oauth-phase-3h2-logs/**
             ts-test-results/**
           if-no-files-found: warn
 
+  # Executes Android instrumentation tests on EVERY push, PR, and manual dispatch
+  # using KVM-accelerated x86_64 emulator on `ubuntu-24.04`.
+  # Note: `libbutler.so` is ARM64-only, so `ButlerIntegratedRuntimeTest` is explicitly
+  # excluded here while shipped debug APKs remain strictly `arm64-v8a`.
   android-emulator-tests:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_emulator_tests == true }}
     needs: build-android-debug
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download Phase 3H.1 APKs
-        uses: actions/download-artifact@v4
+      - name: Download verified butler-android-arm64-poc artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA256: "a8b404080ea2991c691b761297805d9e0c357ba0af9152b9e7f64f970ad39396"
+        run: |
+          DEST="android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$DEST"
+          gh run download 51948131628 \
+            --name butler-android-arm64-poc \
+            --dir /tmp/butler-artifact
+          cp /tmp/butler-artifact/libbutler.so "$DEST/libbutler.so"
+          ACTUAL="$(sha256sum "$DEST/libbutler.so" | awk '{print $1}')"
+          test "$ACTUAL" = "$EXPECTED_SHA256"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
         with:
-          name: itch-android-phase-3h1
-          path: /tmp/phase-3h1-artifact
+          node-version: "22"
+
+      - name: Setup Bun 1.4.5
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install JavaScript dependencies and sync Android web assets
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run compile:web:android-debug
+          bunx cap sync android
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
 
       - name: Setup Android SDK (API 36)
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-36"
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
 
-      - name: Enable KVM group permissions when available
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build x86_64 emulator debug and androidTest APKs
+        working-directory: android
+        shell: bash
         run: |
-          if [ -e /dev/kvm ]; then
-            sudo chmod 666 /dev/kvm
-          fi
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest -PemulatorAbi=x86_64 -PrequireButlerBinary=true --no-daemon
 
-      - name: Run ARM64 instrumentation tests on emulator
+      - name: Enable KVM permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - name: Run x86_64 instrumentation tests on KVM emulator (excluding ARM64-only ButlerIntegratedRuntimeTest)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
-          arch: arm64-v8a
+          target: google_apis
+          arch: x86_64
           profile: Nexus 6
           disable-animations: true
           script: |
             set -euo pipefail
             mkdir -p android-test-results
-            adb install -r /tmp/phase-3h1-artifact/android/oauth-phase-3h1-apks/itch-android-debug-oauth-disabled.apk
-            adb install -r /tmp/phase-3h1-artifact/android/oauth-phase-3h1-apks/app-debug-androidTest.apk
-            adb shell am instrument -w -r io.itch.unofficial.app.test/androidx.test.runner.AndroidJUnitRunner | tee android-test-results/instrument.log
+            adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+            adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+            adb shell am instrument -w -r \
+              -e notClass io.itch.unofficial.app.ButlerIntegratedRuntimeTest \
+              io.itch.unofficial.app.test/androidx.test.runner.AndroidJUnitRunner \
+              | tee android-test-results/instrument.log
+            ! grep -q "FAILURES!!!" android-test-results/instrument.log
 
-      - name: Upload ARM64 emulator instrumentation logs
+      - name: Upload emulator instrumentation logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: itch-android-phase-3h1-emulator
+          name: itch-android-phase-3h2-emulator
           path: android-test-results/**
           if-no-files-found: warn

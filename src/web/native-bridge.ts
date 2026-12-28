@@ -353,6 +353,19 @@ export interface AndroidStorageInfo {
   availableBytes: number;
   totalBytes: number;
   stagingPath: string;
+  installsPath?: string;
+}
+
+export interface AndroidInstalledFile {
+  relativePath: string;
+  sizeBytes: number;
+}
+
+export interface AndroidListInstalledFilesResult {
+  ok: boolean;
+  files: AndroidInstalledFile[];
+  errorCode: string | null;
+  errorMessage: string | null;
 }
 
 export interface DownloadExportToSafOptions {
@@ -363,6 +376,7 @@ export interface DownloadExportToSafOptions {
   mimeType?: string;
   expectedSha256?: string;
   deleteStagedOnSuccess?: boolean;
+  sourceKind?: "staging" | "installs";
 }
 
 export interface NativeCapabilitiesMap {
@@ -427,6 +441,9 @@ interface ItchNativeBridgePlugin {
   downloadExportToSaf(
     options: DownloadExportToSafOptions
   ): Promise<AndroidDownloadSnapshot>;
+  downloadListInstalledFiles(options?: {
+    relativeSubdir?: string;
+  }): Promise<AndroidListInstalledFilesResult>;
   downloadCancel(options: {
     downloadId: string;
   }): Promise<{ cancelled: boolean; downloadId: string }>;
@@ -933,12 +950,33 @@ function sanitizeAndroidStorageInfo(raw: unknown): AndroidStorageInfo {
     availableBytes: finiteOrZero(obj.availableBytes),
     totalBytes: finiteOrZero(obj.totalBytes),
     stagingPath: typeof obj.stagingPath === "string" ? obj.stagingPath : "",
+    installsPath: typeof obj.installsPath === "string" ? obj.installsPath : "",
   };
+}
+
+function sanitizeAndroidInstalledFile(raw: unknown): AndroidInstalledFile | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const relativePath =
+    typeof obj.relativePath === "string" ? obj.relativePath.trim() : "";
+  if (!relativePath) {
+    return null;
+  }
+  const sizeBytes =
+    typeof obj.sizeBytes === "number" &&
+    Number.isFinite(obj.sizeBytes) &&
+    obj.sizeBytes >= 0
+      ? obj.sizeBytes
+      : 0;
+  return { relativePath, sizeBytes };
 }
 
 type DownloadsBridgePlugin = Pick<
   ItchNativeBridgePlugin,
   | "downloadExportToSaf"
+  | "downloadListInstalledFiles"
   | "downloadCancel"
   | "downloadList"
   | "downloadClearFinished"
@@ -977,10 +1015,45 @@ export function createDownloadsBridge(plugin: Partial<DownloadsBridgePlugin>) {
       if (options.deleteStagedOnSuccess !== undefined) {
         payload.deleteStagedOnSuccess = Boolean(options.deleteStagedOnSuccess);
       }
+      if (options.sourceKind !== undefined) {
+        payload.sourceKind = options.sourceKind;
+      }
       const raw = await callNative("downloads.exportToSaf", () =>
         plugin.downloadExportToSaf!(payload)
       );
       return sanitizeAndroidDownloadSnapshot(raw);
+    },
+
+    listInstalledFiles: async (
+      relativeSubdir?: string
+    ): Promise<AndroidListInstalledFilesResult> => {
+      if (typeof plugin.downloadListInstalledFiles !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "downloads.listInstalledFiles",
+          'Native plugin method for "downloads.listInstalledFiles" is not available.'
+        );
+      }
+      const raw = await callNative("downloads.listInstalledFiles", () =>
+        plugin.downloadListInstalledFiles!(
+          relativeSubdir !== undefined ? { relativeSubdir } : undefined
+        )
+      );
+      const rawFiles = Array.isArray(raw?.files) ? raw.files : [];
+      const files: AndroidInstalledFile[] = [];
+      for (const entry of rawFiles) {
+        const clean = sanitizeAndroidInstalledFile(entry);
+        if (clean) {
+          files.push(clean);
+        }
+      }
+      return {
+        ok: Boolean(raw?.ok),
+        files,
+        errorCode: typeof raw?.errorCode === "string" ? raw.errorCode : null,
+        errorMessage:
+          typeof raw?.errorMessage === "string" ? raw.errorMessage : null,
+      };
     },
 
     cancel: async (
@@ -1159,6 +1232,7 @@ export const androidBridge = {
     ),
 
   exportDownloadToSaf: downloadsNative.exportToSaf,
+  listInstalledAndroidFiles: downloadsNative.listInstalledFiles,
   cancelAndroidDownload: downloadsNative.cancel,
   listAndroidDownloads: downloadsNative.list,
   clearFinishedAndroidDownloads: downloadsNative.clearFinished,
