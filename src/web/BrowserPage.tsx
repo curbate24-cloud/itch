@@ -1,10 +1,8 @@
 import React from "react";
+import Button from "renderer/basics/Button";
+import Icon from "renderer/basics/Icon";
 import BrowserBar from "renderer/pages/BrowserPage/BrowserBar";
 import BrowserContext from "renderer/pages/BrowserPage/BrowserContext";
-import DisabledBrowser from "renderer/pages/BrowserPage/DisabledBrowser";
-import disabledStyles from "renderer/pages/BrowserPage/DisabledBrowser.module.css";
-import styles from "renderer/pages/BrowserPage/BrowserPage.module.css";
-import Link from "renderer/basics/Link";
 import Page from "renderer/pages/common/Page";
 import { MeatProps } from "renderer/scenes/HubScene/Meats/types";
 import { actions } from "common/actions";
@@ -13,27 +11,20 @@ import { useAppDispatch, useAppSelector } from "renderer/hooks/redux";
 import { useTab } from "renderer/hooks/useTab";
 
 /**
- * Browser/Android replacement for `src/renderer/pages/BrowserPage/index.tsx`.
+ * Android/Web replacement for `src/renderer/pages/BrowserPage/index.tsx`.
  *
- * The upstream desktop implementation uses Electron's `<webview>` tag, which
- * does not exist in standard browsers or Android WebView. Until the native
- * Android WebView overlay / Capacitor bridge is integrated (Phase 8), this
- * view keeps the original `Page` / `BrowserBar` / `BrowserContext` structure
- * and renders the existing `DisabledBrowser` state explicitly when disabled,
- * or an explicit browser-unavailable notice if the user clicks "Re-enable".
- *
- * Future Android integration point:
- *   Mount a native Android WebView aligned to `.webviewShell`'s bounding rect,
- *   inject `window.ItchApp = { refreshPage, openGameCollections }` via
- *   `@JavascriptInterface`, intercept `itch:` navigations, and sniff
- *   `X-Itch-Download-Key-Id` / `X-Itch-Download-Key-Owner-Id` headers.
+ * Clearly distinguishes the external itch.io web/store view from the native
+ * Library/Management game view (`itch://games/:id`). Because Electron's
+ * `<webview>` element does not exist in Android WebView/browsers, this view
+ * avoids dumping users onto a dead-end screen by providing direct external
+ * browser launch and working in-app navigation shortcuts.
  */
 const BrowserPage = ({ visible }: MeatProps) => {
   const tab = useTab();
   const dispatch = useAppDispatch();
   const sleepy = useAppSelector((rs) => ambientTab(rs, { tab }).sleepy);
   const url = useAppSelector((rs) => ambientTab(rs, { tab }).location?.url);
-  const disableBrowser = useAppSelector((rs) => rs.preferences.disableBrowser);
+  const canExternal = Boolean(url && /^https?:\/\//i.test(url));
 
   if (sleepy && !visible) {
     return null;
@@ -42,36 +33,88 @@ const BrowserPage = ({ visible }: MeatProps) => {
   return (
     <Page>
       <BrowserBar />
-      <div className={styles.main}>
-        <div
-          className={styles.webviewShell}
-          data-android-webview-slot="true"
-        >
-          {disableBrowser ? (
-            <DisabledBrowser />
-          ) : (
-            <div className={disabledStyles.container}>
-              <span>
-                The embedded itch web browser is not available in the standalone
-                browser build (native Android WebView integration is pending).
-              </span>
-              {url && /^https?:\/\//i.test(url) ? (
-                <Link
-                  label="Open externally"
-                  onClick={() =>
-                    dispatch(actions.openInExternalBrowser({ url }))
-                  }
-                />
-              ) : null}
-              <Link
-                label="Keep disabled"
+      <div className="android-browser-page">
+        <section className="android-panel">
+          <div className="android-panel-header">
+            <strong>
+              <Icon icon="earth" /> Web Store Page
+            </strong>
+          </div>
+
+          {url ? <div className="android-path-box">{url}</div> : null}
+
+          <p className="android-muted">
+            The embedded desktop web browser (&lt;webview&gt;) is not available
+            on Android yet. Open this store page in your Android browser, or
+            jump straight to your library, downloads, and storage settings.
+          </p>
+
+          <div className="android-game-actions">
+            {canExternal && url ? (
+              <Button
+                primary
+                icon="open"
                 onClick={() =>
-                  dispatch(actions.updatePreferences({ disableBrowser: true }))
+                  dispatch(actions.openInExternalBrowser({ url }))
                 }
-              />
-            </div>
-          )}
-        </div>
+              >
+                Open in Browser
+              </Button>
+            ) : null}
+            <Button
+              icon="heart-filled"
+              onClick={() =>
+                dispatch(
+                  actions.navigate({
+                    wind: "root",
+                    url: "itch://library/owned",
+                  })
+                )
+              }
+            >
+              My Library
+            </Button>
+            <Button
+              icon="list"
+              onClick={() =>
+                dispatch(
+                  actions.navigate({
+                    wind: "root",
+                    url: "itch://library/installed",
+                  })
+                )
+              }
+            >
+              Installed
+            </Button>
+            <Button
+              icon="download"
+              onClick={() =>
+                dispatch(
+                  actions.navigate({
+                    wind: "root",
+                    url: "itch://downloads",
+                  })
+                )
+              }
+            >
+              Downloads
+            </Button>
+            <Button
+              icon="folder-open"
+              onClick={() =>
+                dispatch(
+                  actions.navigate({
+                    wind: "root",
+                    url: "itch://locations",
+                  })
+                )
+              }
+            >
+              Install Locations
+            </Button>
+          </div>
+        </section>
       </div>
       <BrowserContext />
     </Page>

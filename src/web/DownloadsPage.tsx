@@ -82,12 +82,35 @@ const DownloadsPage = (props: MeatProps) => {
             >
               {checkingUpdates ? "Checking updates…" : "Check for updates"}
             </Button>
+            <Button
+              icon="folder-open"
+              onClick={() =>
+                dispatch(
+                  actions.navigate({
+                    wind: "root",
+                    url: "itch://locations",
+                  })
+                )
+              }
+            >
+              Install locations
+            </Button>
             {storageInfo ? (
               <span className="android-muted">
-                App storage free: {fileSize(storageInfo.availableBytes)}
+                App storage free:{" "}
+                <strong>{fileSize(storageInfo.availableBytes)}</strong>
+                {storageInfo.totalBytes > 0
+                  ? ` of ${fileSize(storageInfo.totalBytes)}`
+                  : ""}
               </span>
             ) : null}
           </div>
+
+          <p className="android-note">
+            Butler downloads and verifies games in app-private POSIX storage.
+            Desktop binaries cannot run on Android; verified files can be
+            exported to your saved SAF folders.
+          </p>
 
           {exportsList.length > 0 ? (
             <div className="android-exports-list">
@@ -97,30 +120,63 @@ const DownloadsPage = (props: MeatProps) => {
                   Clear finished
                 </Button>
               </div>
-              {exportsList.map((item) => (
-                <div key={item.downloadId} className="android-file-row">
-                  <div className="android-upload-info">
-                    <div className="android-upload-name">
-                      {item.displayName} ({item.phase})
+              {exportsList.map((item) => {
+                const pct = Math.max(
+                  0,
+                  Math.min(100, Math.round((item.progress || 0) * 100))
+                );
+                return (
+                  <div key={item.downloadId} className="android-location-card">
+                    <div className="android-file-row">
+                      <div className="android-upload-info">
+                        <div className="android-upload-name-wrap">
+                          {item.displayName}
+                        </div>
+                        <div className="android-muted">
+                          {item.errorMessage
+                            ? item.errorMessage
+                            : `${fileSize(item.bytesTransferred)} / ${fileSize(
+                                item.totalBytes
+                              )}${
+                                item.sha256
+                                  ? ` · SHA-256 ${item.sha256.slice(0, 12)}…`
+                                  : ""
+                              }`}
+                        </div>
+                      </div>
+                      <span
+                        className={`android-status-badge${
+                          item.phase === "completed"
+                            ? " installed"
+                            : item.phase === "failed"
+                            ? " error"
+                            : ""
+                        }`}
+                      >
+                        {item.phase}
+                      </span>
+                      {item.phase === "exporting" ||
+                      item.phase === "verifying" ? (
+                        <Button
+                          icon="cross"
+                          onClick={() => void downloads.cancel(item.downloadId)}
+                        >
+                          Cancel
+                        </Button>
+                      ) : null}
                     </div>
-                    <div className="android-muted">
-                      {item.errorMessage
-                        ? item.errorMessage
-                        : `${fileSize(item.bytesTransferred)} / ${fileSize(
-                            item.totalBytes
-                          )}${item.sha256 ? ` · SHA-256 ${item.sha256.slice(0, 12)}…` : ""}`}
-                    </div>
+                    {item.phase === "exporting" ||
+                    item.phase === "verifying" ? (
+                      <div className="android-progress-track">
+                        <div
+                          className="android-progress-fill"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    ) : null}
                   </div>
-                  {item.phase === "exporting" || item.phase === "verifying" ? (
-                    <Button
-                      icon="cross"
-                      onClick={() => void downloads.cancel(item.downloadId)}
-                    >
-                      Cancel
-                    </Button>
-                  ) : null}
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : null}
         </div>

@@ -30,6 +30,8 @@ const moduleOverrides = new Map([
   ["renderer/pages/BrowserPage", path.resolve(webDir, "BrowserPage.tsx")],
   ["renderer/pages/GamePage", path.resolve(webDir, "GamePage.tsx")],
   ["renderer/pages/DownloadsPage", path.resolve(webDir, "DownloadsPage.tsx")],
+  ["renderer/pages/LocationsPage", path.resolve(webDir, "LocationsPage.tsx")],
+  ["renderer/pages/CavePage", path.resolve(webDir, "CavePage.tsx")],
   ["common/os/platform", path.resolve(webDir, "platform.ts")],
   ["common/ipc", path.resolve(webDir, "ipc-types.ts")],
   ["url", path.resolve(webDir, "node-shims/url.ts")],

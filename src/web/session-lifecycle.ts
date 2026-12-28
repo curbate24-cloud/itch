@@ -58,22 +58,32 @@ export function isSessionExpiredError(err: unknown): boolean {
   return SESSION_EXPIRED_PATTERNS.some((re) => re.test(msg));
 }
 
-export type BackAction = "close_modal" | "close_drawer" | "go_back" | "exit";
+export type BackAction =
+  | "close_modal"
+  | "close_menu"
+  | "close_drawer"
+  | "go_back"
+  | "exit";
 
 /**
  * Deterministic Android Back navigation priority:
  * 1. Close frontmost modal
- * 2. Close mobile navigation drawer
- * 3. Navigate back inside current tab history
- * 4. Let Android perform default back/exit
+ * 2. Close active context/user menu overlay
+ * 3. Close mobile navigation drawer
+ * 4. Navigate back inside current tab history
+ * 5. Let Android perform default back/exit
  */
 export function resolveBackAction(params: {
   hasModal: boolean;
+  menuOpen?: boolean;
   drawerOpen: boolean;
   canGoBack: boolean;
 }): BackAction {
   if (params.hasModal) {
     return "close_modal";
+  }
+  if (params.menuOpen) {
+    return "close_menu";
   }
   if (params.drawerOpen) {
     return "close_drawer";

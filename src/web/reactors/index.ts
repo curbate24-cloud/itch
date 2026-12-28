@@ -6,15 +6,32 @@ import { Watcher } from "common/util/watcher";
 import {
   ButlerUnavailableError,
   UnsupportedInBrowserError,
-} from "web/errors";
-import { androidBridge, isAndroidNative } from "web/native-bridge";
-import { advanceAuthEpoch } from "web/session-lifecycle";
+} from "../errors";
+import { androidBridge, isAndroidNative } from "../native-bridge";
+import { advanceAuthEpoch } from "../session-lifecycle";
+import {
+  buildAndroidGameContextMenuTemplate,
+  buildAndroidUserMenuTemplate,
+  buildHistoryMenuTemplate,
+  computeBackIndex,
+  computeForwardIndex,
+  computeTargetHistoryIndex,
+  filterAndroidContextTemplate,
+  showContextMenu,
+} from "../navigation-helpers";
+import {
+  addSafLocation,
+  defaultSafLocationsDeps,
+  isValidSafContentUri,
+  removeSafLocation,
+  type SafLocationsDeps,
+} from "../saf-locations";
 import {
   refreshAndroidCaves,
   refreshAndroidDownloads,
   registerAndroidDownloadReactors,
   resetDownloadsOnLogout,
-} from "web/reactors/downloads";
+} from "./downloads";
 
 /**
  * Classification of upstream `src/main/reactors/*` for the Android/Capacitor port:
@@ -292,6 +309,229 @@ function registerNavigationReactors(watcher: Watcher) {
   });
 }
 
+export function registerAndroidNavigationMenuReactors(watcher: Watcher) {
+  watcher.on(actions.tabGoBack, async (store, action) => {
+    const { wind, tab } = action.payload;
+    const ti = store.getState().winds[wind]?.tabInstances[tab];
+    if (!ti) return;
+    const nextIndex = computeBackIndex(ti.currentIndex, ti.history.length);
+    if (nextIndex === null) return;
+    store.dispatch(
+      actions.tabGoToIndex({
+        wind,
+        tab,
+        index: nextIndex,
+      })
+    );
+  });
+
+  watcher.on(actions.tabGoForward, async (store, action) => {
+    const { wind, tab } = action.payload;
+    const ti = store.getState().winds[wind]?.tabInstances[tab];
+    if (!ti) return;
+    const nextIndex = computeForwardIndex(ti.currentIndex, ti.history.length);
+    if (nextIndex === null) return;
+    store.dispatch(
+      actions.tabGoToIndex({
+        wind,
+        tab,
+        index: nextIndex,
+      })
+    );
+  });
+
+  watcher.on(actions.tabGoToIndex, async (store, action) => {
+    const { wind, tab, index } = action.payload;
+    const ti = store.getState().winds[wind]?.tabInstances[tab];
+    if (!ti) return;
+    const validIndex = computeTargetHistoryIndex(
+      ti.currentIndex,
+      ti.history.length,
+      index
+    );
+    if (validIndex === null) return;
+    store.dispatch(
+      actions.tabWentToIndex({
+        wind,
+        tab,
+        index: validIndex,
+        oldIndex: ti.currentIndex,
+      })
+    );
+  });
+
+  watcher.on(actions.commandGoBack, async (store, action) => {
+    const { wind } = action.payload;
+    const tab = store.getState().winds[wind]?.navigation.tab;
+    if (!tab) return;
+    store.dispatch(actions.tabGoBack({ wind, tab }));
+  });
+
+  watcher.on(actions.commandGoForward, async (store, action) => {
+    const { wind } = action.payload;
+    const tab = store.getState().winds[wind]?.navigation.tab;
+    if (!tab) return;
+    store.dispatch(actions.tabGoForward({ wind, tab }));
+  });
+
+  watcher.on(actions.commandBack, async (store, action) => {
+    const { wind } = action.payload;
+    const tab = store.getState().winds[wind]?.navigation.tab;
+    if (!tab) return;
+    store.dispatch(actions.tabGoBack({ wind, tab }));
+  });
+
+  watcher.on(actions.commandReload, async (store, action) => {
+    const { wind } = action.payload;
+    const tab = store.getState().winds[wind]?.navigation.tab;
+    if (!tab) return;
+    store.dispatch(actions.tabReloaded({ wind, tab }));
+  });
+
+  watcher.on(actions.openUserMenu, async (store, action) => {
+    const { wind, clientX, clientY } = action.payload;
+    const username = store.getState().profile.profile?.user?.username;
+    showContextMenu({
+      title: username ? `Signed in as ${username}` : "Menu",
+      template: buildAndroidUserMenuTemplate(wind || "root"),
+      clientX,
+      clientY,
+    });
+  });
+
+  watcher.on(actions.popupContextMenu, async (_store, action) => {
+    const { template, clientX, clientY } = action.payload;
+    const filtered = filterAndroidContextTemplate(template ?? []);
+    if (filtered.length === 0) {
+      return;
+    }
+    showContextMenu({
+      template: filtered,
+      clientX,
+      clientY,
+    });
+  });
+
+  watcher.on(actions.openTabBackHistory, async (store, action) => {
+    const { wind, tab, clientX, clientY } = action.payload;
+    const ti = store.getState().winds[wind]?.tabInstances[tab];
+    if (!ti) return;
+    const template = buildHistoryMenuTemplate({
+      history: ti.history,
+      currentIndex: ti.currentIndex,
+      direction: "back",
+      wind,
+      tab,
+    });
+    if (template.length === 0) return;
+    showContextMenu({
+      title: "Back history",
+      template,
+      clientX,
+      clientY,
+    });
+  });
+
+  watcher.on(actions.openTabForwardHistory, async (store, action) => {
+    const { wind, tab, clientX, clientY } = action.payload;
+    const ti = store.getState().winds[wind]?.tabInstances[tab];
+    if (!ti) return;
+    const template = buildHistoryMenuTemplate({
+      history: ti.history,
+      currentIndex: ti.currentIndex,
+      direction: "forward",
+      wind,
+      tab,
+    });
+    if (template.length === 0) return;
+    showContextMenu({
+      title: "Forward history",
+      template,
+      clientX,
+      clientY,
+    });
+  });
+
+  watcher.on(actions.openGameContextMenu, async (store, action) => {
+    const { wind, game, clientX, clientY } = action.payload;
+    const caveIds = store.getState().commons.caveIdsByGameId[String(game.id)];
+    const isInstalled = Array.isArray(caveIds) && caveIds.length > 0;
+    showContextMenu({
+      title: game.title,
+      template: buildAndroidGameContextMenuTemplate({
+        game,
+        isInstalled,
+        wind: wind || "root",
+      }),
+      clientX,
+      clientY,
+    });
+  });
+}
+
+export function registerAndroidLocationReactors(
+  watcher: Watcher,
+  deps: SafLocationsDeps = defaultSafLocationsDeps
+) {
+  watcher.on(actions.addInstallLocation, async (store) => {
+    const result = await addSafLocation(deps);
+    if (result.status === "cancelled") {
+      return;
+    }
+    if (result.status === "error") {
+      store.dispatch(actions.statusMessage({ message: result.message }));
+      return;
+    }
+    store.dispatch(
+      actions.statusMessage({
+        message: `Added export folder: ${result.directory.displayName}`,
+      })
+    );
+    store.dispatch(actions.installLocationsChanged({}));
+  });
+
+  watcher.on(actions.removeInstallLocation, async (store, action) => {
+    const { id } = action.payload;
+    if (!isValidSafContentUri(id)) {
+      store.dispatch(
+        actions.statusMessage({
+          message:
+            "App-private Butler install storage is managed by Android and cannot be removed.",
+        })
+      );
+      return;
+    }
+    const res = await removeSafLocation(id, deps);
+    if (!res.ok) {
+      store.dispatch(
+        actions.statusMessage({
+          message: res.message || "Could not remove folder permission.",
+        })
+      );
+      return;
+    }
+    store.dispatch(
+      actions.statusMessage({
+        message: "Removed SAF export folder permission.",
+      })
+    );
+    store.dispatch(actions.installLocationsChanged({}));
+  });
+
+  watcher.on(actions.browseInstallLocation, async (store, action) => {
+    store.dispatch(
+      actions.navigate({
+        wind: "root",
+        url: `itch://locations/${encodeURIComponent(action.payload.id)}`,
+      })
+    );
+  });
+
+  watcher.on(actions.silentlyScanInstallLocations, async () => {
+    // App-private Butler install location is fixed; SAF folders are validated on demand.
+  });
+}
+
 function registerUnsupportedNativeReactors(watcher: Watcher) {
   watcher.on(actions.retrySetup, async (store) => {
     if (isAndroidNative()) {
@@ -397,6 +637,8 @@ export function registerWebReactors(watcher: Watcher) {
   registerLocaleReactors(watcher, logger);
   registerModalReactors(watcher);
   registerNavigationReactors(watcher);
+  registerAndroidNavigationMenuReactors(watcher);
+  registerAndroidLocationReactors(watcher);
   registerAuthReactors(watcher);
   registerAndroidDownloadReactors(watcher);
   registerUnsupportedNativeReactors(watcher);

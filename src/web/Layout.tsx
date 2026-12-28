@@ -14,6 +14,14 @@ import styles from "renderer/App/Layout/Layout.module.css";
 import { oauth } from "./bridge";
 import { androidBridge, isAndroidNative } from "./native-bridge";
 import { registerAndroidBackHandler } from "./native-shell";
+import {
+  closeContextMenu,
+  getActiveContextMenu,
+  resolveAndroidTopbarTitle,
+  resolveMenuItemLabel,
+  subscribeContextMenu,
+  type ActiveContextMenu,
+} from "./navigation-helpers";
 import { toButlerProfile } from "./oauth-login-model";
 import { createForegroundResumer, resolveBackAction } from "./session-lifecycle";
 
@@ -28,6 +36,80 @@ function shouldInspectHubScene(): boolean {
   }
   return new URLSearchParams(window.location.search).get("scene") === "hub";
 }
+
+const AndroidContextMenuOverlay = ({
+  menu,
+  onClose,
+  onDispatchAction,
+}: {
+  menu: ActiveContextMenu;
+  onClose: () => void;
+  onDispatchAction: (action: any) => void;
+}) => {
+  return (
+    <div
+      className="android-menu-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label={menu.title || "Menu"}
+    >
+      <button
+        type="button"
+        className="android-menu-backdrop"
+        aria-label="Close menu"
+        onClick={onClose}
+      />
+      <div className="android-menu-sheet" role="menu">
+        {menu.title ? (
+          <div className="android-menu-title">{menu.title}</div>
+        ) : null}
+        <div className="android-menu-items">
+          {menu.template.map((item, idx) => {
+            if (item.type === "separator") {
+              return (
+                <div
+                  key={`sep-${idx}`}
+                  className="android-menu-separator"
+                  role="separator"
+                />
+              );
+            }
+            const label = resolveMenuItemLabel(item);
+            if (!label) {
+              return null;
+            }
+            const disabled = item.enabled === false;
+            return (
+              <button
+                key={item.id || `item-${idx}`}
+                type="button"
+                role="menuitem"
+                className="android-menu-item"
+                disabled={disabled}
+                onClick={() => {
+                  if (disabled) return;
+                  onClose();
+                  if (item.action) {
+                    onDispatchAction(item.action);
+                  }
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          className="android-menu-cancel"
+          onClick={onClose}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+};
 
 const Layout = () => {
   const dispatch = useAppDispatch();
@@ -44,22 +126,36 @@ const Layout = () => {
   const activeTabInstance = useAppSelector((rs) =>
     activeTabId ? rs.winds[wind]?.tabInstances[activeTabId] : undefined
   );
-  const currentUrl =
-    activeTabInstance?.history[activeTabInstance.currentIndex]?.url ?? "";
-  const canGoBack = (activeTabInstance?.currentIndex ?? 0) > 0;
+  const historyLength = activeTabInstance?.history.length ?? 0;
+  const currentIndex = activeTabInstance?.currentIndex ?? 0;
+  const currentPage = activeTabInstance?.history[currentIndex];
+  const currentUrl = currentPage?.url ?? "";
+  const rawPageLabel = currentPage?.label;
+  const pageLabel =
+    typeof rawPageLabel === "string" ? rawPageLabel : undefined;
+  const canGoBack = currentIndex > 0;
+  const canGoForward = currentIndex >= 0 && currentIndex < historyLength - 1;
   const setupDone = useAppSelector((rs) => rs.setup.done);
   const profile = useAppSelector((rs) => rs.profile.profile);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ActiveContextMenu | null>(() =>
+    getActiveContextMenu()
+  );
   const nativeAndroid = isAndroidNative();
   const profileRef = useRef(profile);
   profileRef.current = profile;
   const restoredSessionRef = useRef<string | null>(null);
 
-  // Close mobile drawer whenever the user navigates to a new page/tab.
+  useEffect(() => {
+    return subscribeContextMenu((menu) => setContextMenu(menu));
+  }, []);
+
+  // Close mobile drawer and menus whenever the user navigates to a new page/tab.
   useEffect(() => {
     setDrawerOpen(false);
-  }, [activeTabId, currentUrl]);
+    closeContextMenu();
+  }, [activeTabId, currentUrl, currentIndex]);
 
   // Restore in-memory authenticated session after Android Activity rotation/recreation.
   // Never calls Profile.UseSavedLogin and remains unauthenticated after cold process restart.
@@ -135,7 +231,26 @@ const Layout = () => {
     }
   }, [activeTabId, canGoBack, dispatch, wind]);
 
-  // Hardware / gesture Back button priority: modal -> drawer -> tab history -> exit.
+  const handleGoForward = useCallback(() => {
+    if (activeTabId && canGoForward) {
+      dispatch(actions.tabGoForward({ wind, tab: activeTabId }));
+    }
+  }, [activeTabId, canGoForward, dispatch, wind]);
+
+  const handleOpenUserMenu = useCallback(
+    (e: React.MouseEvent<HTMLButtonElement>) => {
+      dispatch(
+        actions.openUserMenu({
+          wind,
+          clientX: e.clientX,
+          clientY: e.clientY,
+        })
+      );
+    },
+    [dispatch, wind]
+  );
+
+  // Hardware / gesture Back button priority: modal -> menu -> drawer -> tab history -> exit.
   useEffect(() => {
     if (!nativeAndroid) {
       return;
@@ -143,12 +258,16 @@ const Layout = () => {
     return registerAndroidBackHandler(() => {
       const action = resolveBackAction({
         hasModal,
+        menuOpen: Boolean(contextMenu),
         drawerOpen,
         canGoBack,
       });
       switch (action) {
         case "close_modal":
           dispatch(actions.closeModal({ wind }));
+          return true;
+        case "close_menu":
+          closeContextMenu();
           return true;
         case "close_drawer":
           setDrawerOpen(false);
@@ -161,10 +280,20 @@ const Layout = () => {
           return false;
       }
     });
-  }, [nativeAndroid, hasModal, drawerOpen, canGoBack, dispatch, wind, handleGoBack]);
+  }, [
+    nativeAndroid,
+    hasModal,
+    contextMenu,
+    drawerOpen,
+    canGoBack,
+    dispatch,
+    wind,
+    handleGoBack,
+  ]);
 
   const devInspectHub = shouldInspectHubScene();
   const showHub = (setupDone && Boolean(profile)) || devInspectHub;
+  const topbarTitle = resolveAndroidTopbarTitle(currentUrl, pageLabel);
 
   let scene: React.ReactNode;
   if (setupDone && profile) {
@@ -211,7 +340,24 @@ const Layout = () => {
             >
               <Icon icon="arrow-left" />
             </button>
-            <span className="android-mobile-title">itch</span>
+            <button
+              type="button"
+              className="android-mobile-icon-btn"
+              aria-label="Go forward"
+              disabled={!canGoForward}
+              onClick={handleGoForward}
+            >
+              <Icon icon="arrow-right" />
+            </button>
+            <span className="android-mobile-title">{topbarTitle}</span>
+            <button
+              type="button"
+              className="android-mobile-icon-btn"
+              aria-label="Account and actions menu"
+              onClick={handleOpenUserMenu}
+            >
+              <Icon icon="more_vert" />
+            </button>
           </header>
           <div
             className="android-hub-shell"
@@ -231,6 +377,13 @@ const Layout = () => {
       ) : (
         scene
       )}
+      {contextMenu ? (
+        <AndroidContextMenuOverlay
+          menu={contextMenu}
+          onClose={closeContextMenu}
+          onDispatchAction={(action) => dispatch(action)}
+        />
+      ) : null}
       {wind === "root" ? <StatusBar /> : null}
       {hasModal ? null : <HintTooltip />}
       <NonLocalIndicator />
