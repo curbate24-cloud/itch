@@ -17,6 +17,11 @@ import {
 } from "web/bridge";
 import { isAndroidNative } from "web/native-bridge";
 import {
+  APP_PRIVATE_DESTINATION_ID,
+  getPreferredInstallDestination,
+  setPreferredInstallDestination,
+} from "web/auto-saf-export";
+import {
   addSafLocation,
   listSafLocations,
   removeSafLocation,
@@ -42,6 +47,9 @@ const LocationsPage = (_props: MeatProps) => {
     InstallLocationSummary[]
   >([]);
   const [safLocations, setSafLocations] = useState<SafLocationEntry[]>([]);
+  const [preferredDest, setPreferredDest] = useState<string>(() =>
+    getPreferredInstallDestination()
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -71,6 +79,7 @@ const LocationsPage = (_props: MeatProps) => {
         setStorageInfo(storageRes);
       }
       setSafLocations(safRes);
+      setPreferredDest(getPreferredInstallDestination());
       const locs = butlerRes?.installLocations;
       setButlerLocations(Array.isArray(locs) ? locs : []);
     } catch (err: any) {
@@ -106,6 +115,19 @@ const LocationsPage = (_props: MeatProps) => {
     }
   }, [dispatch, refreshAll]);
 
+  const handleUseAppPrivateDefault = useCallback(() => {
+    setError(null);
+    try {
+      const saved = setPreferredInstallDestination(APP_PRIVATE_DESTINATION_ID);
+      setPreferredDest(saved);
+      setNotice(
+        "New installs will stay in app-private Butler storage unless you pick a folder in the install dialog."
+      );
+    } catch (err: any) {
+      setError(err?.message || "Could not update default install destination.");
+    }
+  }, []);
+
   const handleSetDefault = useCallback(
     async (uri: string, displayName: string) => {
       setBusy(true);
@@ -117,7 +139,11 @@ const LocationsPage = (_props: MeatProps) => {
           setError(res.message || "Could not set default export folder.");
           return;
         }
-        setNotice(`"${displayName}" is now the default SAF export folder.`);
+        const saved = setPreferredInstallDestination(uri);
+        setPreferredDest(saved);
+        setNotice(
+          `New installs will automatically export their full game folder to "${displayName}".`
+        );
         await refreshAll();
       } finally {
         setBusy(false);
@@ -137,6 +163,10 @@ const LocationsPage = (_props: MeatProps) => {
           setError(res.message || "Could not release folder permission.");
           return;
         }
+        if (preferredDest === uri) {
+          setPreferredInstallDestination(APP_PRIVATE_DESTINATION_ID);
+          setPreferredDest(APP_PRIVATE_DESTINATION_ID);
+        }
         setNotice(`Removed "${displayName}" and released its permission.`);
         dispatch(actions.installLocationsChanged({}));
         await refreshAll();
@@ -144,7 +174,7 @@ const LocationsPage = (_props: MeatProps) => {
         setBusy(false);
       }
     },
-    [dispatch, refreshAll]
+    [dispatch, preferredDest, refreshAll]
   );
 
   const totalInstalledBytes = butlerLocations.reduce(
@@ -213,10 +243,19 @@ const LocationsPage = (_props: MeatProps) => {
           <section className="android-panel">
             <div className="android-panel-header">
               <strong>
-                <Icon icon="folder" /> App-Private Butler Storage (Active
-                Install Destination)
+                <Icon icon="folder" /> App-Private Butler Storage (Internal POSIX)
               </strong>
-              <span className="android-status-badge installed">Default</span>
+              {preferredDest === APP_PRIVATE_DESTINATION_ID ? (
+                <span className="android-status-badge installed">Default</span>
+              ) : (
+                <Button
+                  icon="checkmark"
+                  disabled={busy}
+                  onClick={handleUseAppPrivateDefault}
+                >
+                  Use as default
+                </Button>
+              )}
             </div>
 
             {storageInfo ? (
@@ -287,11 +326,11 @@ const LocationsPage = (_props: MeatProps) => {
             </div>
 
             <p className="android-note">
-              Export folders use Android&apos;s Storage Access Framework
-              (persisted <code>content://</code> permissions). Verified game
-              files can be copied from app-private storage to any folder below.
-              Removing a folder releases app permission without deleting your
-              files.
+              When a SAF folder is set as default (or chosen during install),
+              Butler downloads and verifies the game in app-private storage,
+              then automatically exports the entire game folder there with all
+              subdirectories intact. Removing a folder releases app permission
+              without deleting your files.
             </p>
 
             {safLocations.length === 0 ? (
@@ -315,9 +354,13 @@ const LocationsPage = (_props: MeatProps) => {
                         </div>
                       </div>
                       <div className="android-status-tags">
-                        {loc.isDefault ? (
+                        {preferredDest === loc.uri ? (
                           <span className="android-status-badge installed">
-                            Default export
+                            Default auto-export
+                          </span>
+                        ) : loc.isDefault ? (
+                          <span className="android-status-badge">
+                            Saved export folder
                           </span>
                         ) : null}
                         {loc.valid ? (
@@ -339,7 +382,7 @@ const LocationsPage = (_props: MeatProps) => {
                     ) : null}
 
                     <div className="android-game-actions">
-                      {!loc.isDefault && loc.valid ? (
+                      {preferredDest !== loc.uri && loc.valid ? (
                         <Button
                           icon="checkmark"
                           disabled={busy}

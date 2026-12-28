@@ -19,8 +19,13 @@ import {
 } from "web/html-game";
 import { getAuthEpoch, isEpochCurrent } from "web/session-lifecycle";
 import type { SafLocationEntry } from "web/saf-locations";
+import {
+  APP_PRIVATE_DESTINATION_ID,
+  getPreferredInstallDestination,
+  setPreferredInstallDestination,
+} from "web/auto-saf-export";
 
-export const APP_PRIVATE_LOCATION_KEY = "android-default";
+export const APP_PRIVATE_LOCATION_KEY = APP_PRIVATE_DESTINATION_ID;
 
 export interface AndroidInstallDialogProps {
   game: Game;
@@ -35,6 +40,7 @@ export interface AndroidInstallDialogProps {
   onConfirmInstall: (choice: {
     upload: Upload;
     exportSafUri: string | null;
+    exportSafLabel: string | null;
   }) => void;
 }
 
@@ -78,9 +84,16 @@ const AndroidInstallDialog: React.FC<AndroidInstallDialogProps> = ({
       return grouped.primary[0]?.id ?? grouped.other[0]?.id;
     }
   );
-  const [selectedLocationKey, setSelectedLocationKey] = useState<string>(
-    APP_PRIVATE_LOCATION_KEY
-  );
+  const [selectedLocationKey, setSelectedLocationKey] = useState<string>(() => {
+    const preferred = getPreferredInstallDestination();
+    if (
+      preferred !== APP_PRIVATE_LOCATION_KEY &&
+      safLocations.some((loc) => loc.uri === preferred && loc.valid)
+    ) {
+      return preferred;
+    }
+    return APP_PRIVATE_LOCATION_KEY;
+  });
   const [uploadMenuOpen, setUploadMenuOpen] = useState(false);
   const [locationMenuOpen, setLocationMenuOpen] = useState(false);
   const [addingLocation, setAddingLocation] = useState(false);
@@ -490,12 +503,17 @@ const AndroidInstallDialog: React.FC<AndroidInstallDialogProps> = ({
 
           {selectedSafFolder ? (
             <p className="android-note">
-              Butler installs and verifies files in app-private storage (Android
-              SAF <code>content://</code> folders cannot be passed directly to
-              Butler). You can export verified files to{" "}
-              <strong>{selectedSafFolder.displayName}</strong> after install.
+              Downloads and verifies in app-private storage, then automatically
+              exports the complete game folder to{" "}
+              <strong>{selectedSafFolder.displayName}</strong>. Verified files
+              stay saved internally if an export is interrupted or cancelled.
             </p>
-          ) : null}
+          ) : (
+            <p className="android-note">
+              Installs and verifies inside app-private storage for fast offline
+              management and updates.
+            </p>
+          )}
 
           {/* Disk space rows matching official PlanInstall modal */}
           <div className="android-install-space-box">
@@ -549,9 +567,17 @@ const AndroidInstallDialog: React.FC<AndroidInstallDialogProps> = ({
             disabled={!canConfirm}
             onClick={() => {
               if (!selectedUpload) return;
+              try {
+                setPreferredInstallDestination(
+                  selectedSafFolder?.uri ?? APP_PRIVATE_LOCATION_KEY
+                );
+              } catch {
+                // Non-fatal: still proceed with the chosen destination for this install.
+              }
               onConfirmInstall({
                 upload: selectedUpload,
                 exportSafUri: selectedSafFolder?.uri ?? null,
+                exportSafLabel: selectedSafFolder?.displayName ?? null,
               });
             }}
           >

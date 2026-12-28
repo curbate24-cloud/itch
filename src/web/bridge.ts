@@ -15,10 +15,14 @@ import {
   type AndroidInstalledFile,
   type AndroidListInstalledFilesResult,
   type AndroidStorageInfo,
+  type DownloadExportDirectoryToSafOptions,
   type DownloadExportToSafOptions,
   type DownloadPhase,
+  type InAppBrowserResult,
   type LaunchHtmlGameOptions,
   type LaunchHtmlGameResult,
+  type OpenInAppBrowserOptions,
+  type SafDuplicatePolicy,
   type OAuthCancelOptions,
   type OAuthPhase,
   type OAuthProfile,
@@ -57,10 +61,14 @@ export type {
   AndroidInstalledFile,
   AndroidListInstalledFilesResult,
   AndroidStorageInfo,
+  DownloadExportDirectoryToSafOptions,
   DownloadExportToSafOptions,
   DownloadPhase,
+  InAppBrowserResult,
   LaunchHtmlGameOptions,
   LaunchHtmlGameResult,
+  OpenInAppBrowserOptions,
+  SafDuplicatePolicy,
   OAuthCancelOptions,
   OAuthPhase,
   OAuthProfile,
@@ -505,6 +513,18 @@ export const downloads = {
     );
   },
 
+  exportDirectoryToSaf: async (
+    options: DownloadExportDirectoryToSafOptions
+  ): Promise<AndroidDownloadSnapshot> => {
+    if (isAndroidNative()) {
+      return androidBridge.exportDirectoryToSaf(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "downloads.exportDirectoryToSaf",
+      "requires native Android full-directory SAF export bridge"
+    );
+  },
+
   listInstalledFiles: async (
     relativeSubdir?: string
   ): Promise<AndroidListInstalledFilesResult> => {
@@ -584,6 +604,20 @@ export const htmlGame = {
     throw new UnsupportedInBrowserError(
       "htmlGame.launch",
       "requires native Android isolated WebView game runner"
+    );
+  },
+};
+
+export const inAppBrowser = {
+  open: async (
+    options?: OpenInAppBrowserOptions
+  ): Promise<InAppBrowserResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.openInAppBrowser(options);
+    }
+    throw new UnsupportedInBrowserError(
+      "browser.openInApp",
+      "requires native Android isolated WebView browser activity"
     );
   },
 };

@@ -11,6 +11,16 @@ import {
   type AndroidDownloadSnapshot,
   type AndroidStorageInfo,
 } from "web/bridge";
+import {
+  applyDownloadSnapshotToAutoExportJob,
+  cancelAutoSafExport,
+  clearAutoExportJob,
+  clearFinishedAutoExportJobs,
+  getAutoExportJobs,
+  retryAutoSafExport,
+  subscribeAutoExportJobs,
+  type AutoSafExportJob,
+} from "web/auto-saf-export";
 import { isAndroidNative } from "web/native-bridge";
 
 /**
@@ -25,6 +35,9 @@ const DownloadsPage = (props: MeatProps) => {
     null
   );
   const [exportsList, setExportsList] = useState<AndroidDownloadSnapshot[]>([]);
+  const [autoExports, setAutoExports] = useState<AutoSafExportJob[]>(() =>
+    getAutoExportJobs()
+  );
   const [exportsOpen, setExportsOpen] = useState(false);
 
   const refreshNativeStatus = useCallback(async () => {
@@ -51,6 +64,10 @@ const DownloadsPage = (props: MeatProps) => {
   }, []);
 
   useEffect(() => {
+    return subscribeAutoExportJobs(setAutoExports);
+  }, []);
+
+  useEffect(() => {
     if (!isAndroidNative()) {
       return;
     }
@@ -60,6 +77,7 @@ const DownloadsPage = (props: MeatProps) => {
     downloads
       .addProgressListener((snapshot) => {
         if (!active) return;
+        applyDownloadSnapshotToAutoExportJob(snapshot);
         if (snapshot.phase === "exporting" || snapshot.phase === "verifying") {
           setExportsOpen(true);
         }
@@ -126,6 +144,108 @@ const DownloadsPage = (props: MeatProps) => {
               </span>
             ) : null}
           </div>
+
+          {autoExports.length > 0 ? (
+            <div className="android-exports-list">
+              <div className="android-panel-header">
+                <strong>
+                  <Icon icon="folder-open" /> Automatic folder exports (
+                  {autoExports.length})
+                </strong>
+                {autoExports.some(
+                  (j) =>
+                    j.status === "completed" ||
+                    j.status === "failed" ||
+                    j.status === "cancelled"
+                ) ? (
+                  <Button
+                    icon="delete"
+                    onClick={() => clearFinishedAutoExportJobs()}
+                  >
+                    Clear finished
+                  </Button>
+                ) : null}
+              </div>
+              {autoExports.map((job) => {
+                const pct =
+                  job.totalFiles > 0
+                    ? Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          Math.round((job.filesCompleted / job.totalFiles) * 100)
+                        )
+                      )
+                    : 0;
+                return (
+                  <div key={job.gameId} className="android-location-card">
+                    <div className="android-file-row">
+                      <div className="android-upload-info">
+                        <div className="android-upload-name-wrap">
+                          {job.gameTitle} → {job.destinationLabel}/
+                          {job.folderName}
+                        </div>
+                        <div className="android-muted">
+                          {job.errorMessage
+                            ? job.errorMessage
+                            : job.status === "pending"
+                            ? "Waiting for download & verification to finish"
+                            : `${job.filesCompleted} / ${job.totalFiles} files${
+                                job.currentFile ? ` · ${job.currentFile}` : ""
+                              }`}
+                        </div>
+                      </div>
+                      <span
+                        className={`android-status-badge${
+                          job.status === "completed"
+                            ? " installed"
+                            : job.status === "failed"
+                            ? " error"
+                            : ""
+                        }`}
+                      >
+                        {job.status}
+                      </span>
+                      {job.status === "exporting" ||
+                      job.status === "pending" ? (
+                        <Button
+                          icon="cross"
+                          onClick={() => void cancelAutoSafExport(job.gameId)}
+                        >
+                          Cancel
+                        </Button>
+                      ) : null}
+                      {job.status === "failed" || job.status === "cancelled" ? (
+                        <>
+                          <Button
+                            primary
+                            icon="repeat"
+                            onClick={() => void retryAutoSafExport(job.gameId)}
+                          >
+                            Retry export
+                          </Button>
+                          <Button
+                            icon="cross"
+                            onClick={() => clearAutoExportJob(job.gameId)}
+                          >
+                            Dismiss
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
+                    {job.status === "exporting" ? (
+                      <div className="android-progress-track">
+                        <div
+                          className="android-progress-fill"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
 
           {exportsList.length > 0 ? (
             <div className="android-secondary-exports">

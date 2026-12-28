@@ -5,10 +5,14 @@ package io.itch.unofficial.app
  * Butler JSON-RPC calls on Android.
  *
  * Root cause addressed (Phase 3H):
- * `Downloads.Drive` is a long-running queue driver RPC that stays open until
- * all queued downloads, extractions, and verifications finish. Previously it
- * inherited the global 30,000 ms default timeout and threw raw `stderrTail`
- * arrays into the UI when it exceeded 30 seconds.
+ * 1. `Downloads.Drive` is a long-running queue driver RPC that stays open until
+ *    all queued downloads, extractions, and verifications finish. Previously it
+ *    inherited the global 30,000 ms default timeout and threw raw `stderrTail`
+ *    arrays into the UI when it exceeded 30 seconds.
+ * 2. Client-side cancellation previously dropped the pending future without
+ *    sending `Downloads.Drive.Cancel`, leaving an orphaned driver loop inside
+ *    Butler. `Downloads.Drive.Cancel` uses a short 5,000 ms control timeout so
+ *    graceful cancellation never stalls shutdown or logout.
  */
 object ButlerRpcTimeoutPolicy {
     const val MIN_TIMEOUT_MS = 100L
@@ -35,7 +39,8 @@ object ButlerRpcTimeoutPolicy {
 
     fun defaultTimeoutMsFor(method: String): Long {
         return when (method.trim()) {
-            "Meta.Shutdown" -> SHUTDOWN_TIMEOUT_MS
+            "Meta.Shutdown",
+            "Downloads.Drive.Cancel" -> SHUTDOWN_TIMEOUT_MS
             "Version.Get" -> HEALTH_TIMEOUT_MS
             "Downloads.Drive" -> DOWNLOADS_DRIVE_TIMEOUT_MS
             "CheckUpdate" -> CHECK_UPDATE_TIMEOUT_MS
@@ -53,6 +58,8 @@ object ButlerRpcTimeoutPolicy {
     fun maxTimeoutMsFor(method: String): Long {
         return when (method.trim()) {
             "Downloads.Drive" -> DOWNLOADS_DRIVE_MAX_TIMEOUT_MS
+            "Downloads.Drive.Cancel",
+            "Meta.Shutdown" -> HEALTH_TIMEOUT_MS
             "CheckUpdate" -> 600_000L
             "Install.PlanUpload",
             "Install.Queue",

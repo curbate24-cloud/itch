@@ -85,6 +85,16 @@ export interface LaunchHtmlGameResult {
   entryPath: string;
 }
 
+export interface OpenInAppBrowserOptions {
+  url?: string;
+}
+
+export interface InAppBrowserResult {
+  closed: boolean;
+  selectedGameUrl: string | null;
+  openInstallHint: boolean;
+}
+
 export type SafSelectionStatus =
   | "selected"
   | "cancelled"
@@ -359,6 +369,13 @@ export interface AndroidDownloadSnapshot {
   errorCode: string | null;
   errorMessage: string | null;
   updatedAtMs: number;
+  currentFile: string | null;
+  filesCompleted: number;
+  totalFiles: number;
+  failedCount: number;
+  folderName: string | null;
+  treeUri: string | null;
+  sourceSubdir: string | null;
 }
 
 export interface AndroidStorageInfo {
@@ -391,11 +408,23 @@ export interface DownloadExportToSafOptions {
   sourceKind?: "staging" | "installs";
 }
 
+export type SafDuplicatePolicy = "skip" | "replace" | "error";
+
+export interface DownloadExportDirectoryToSafOptions {
+  downloadId: string;
+  sourceSubdir: string;
+  treeUri: string;
+  folderName: string;
+  duplicatePolicy?: SafDuplicatePolicy;
+  sourceKind?: "staging" | "installs";
+}
+
 export interface NativeCapabilitiesMap {
   getPlatformInfo: NativeCapabilityStatus;
   sysinfoReport: NativeCapabilityStatus;
   getUserCacheSize: NativeCapabilityStatus;
   openExternalUrl: NativeCapabilityStatus;
+  inAppBrowser?: NativeCapabilityStatus;
   readAppLog: NativeCapabilityStatus;
   showOpenDialog: NativeCapabilityStatus;
   pathKind: NativeCapabilityStatus;
@@ -419,6 +448,7 @@ interface ItchNativeBridgePlugin {
   openExternalUrl(options: {
     url: string;
   }): Promise<{ opened: boolean; url: string }>;
+  openInAppBrowser(options?: OpenInAppBrowserOptions): Promise<InAppBrowserResult>;
   readAppLog(): Promise<{ content: string }>;
   showOpenDialog(): Promise<SafSelectDirectoryResult>;
   selectDirectory(): Promise<SafSelectDirectoryResult>;
@@ -452,6 +482,9 @@ interface ItchNativeBridgePlugin {
   }): Promise<{ cancelledCount: number }>;
   downloadExportToSaf(
     options: DownloadExportToSafOptions
+  ): Promise<AndroidDownloadSnapshot>;
+  downloadExportDirectoryToSaf(
+    options: DownloadExportDirectoryToSafOptions
   ): Promise<AndroidDownloadSnapshot>;
   downloadListInstalledFiles(options?: {
     relativeSubdir?: string;
@@ -951,6 +984,14 @@ export function sanitizeAndroidDownloadSnapshot(
     errorMessage:
       typeof obj.errorMessage === "string" ? obj.errorMessage : null,
     updatedAtMs: finiteOrZero(obj.updatedAtMs),
+    currentFile: typeof obj.currentFile === "string" ? obj.currentFile : null,
+    filesCompleted: Math.floor(finiteOrZero(obj.filesCompleted)),
+    totalFiles: Math.floor(finiteOrZero(obj.totalFiles)),
+    failedCount: Math.floor(finiteOrZero(obj.failedCount)),
+    folderName: typeof obj.folderName === "string" ? obj.folderName : null,
+    treeUri: typeof obj.treeUri === "string" ? obj.treeUri : null,
+    sourceSubdir:
+      typeof obj.sourceSubdir === "string" ? obj.sourceSubdir : null,
   };
 }
 
@@ -989,6 +1030,7 @@ function sanitizeAndroidInstalledFile(raw: unknown): AndroidInstalledFile | null
 type DownloadsBridgePlugin = Pick<
   ItchNativeBridgePlugin,
   | "downloadExportToSaf"
+  | "downloadExportDirectoryToSaf"
   | "downloadListInstalledFiles"
   | "downloadCancel"
   | "downloadList"
@@ -1033,6 +1075,34 @@ export function createDownloadsBridge(plugin: Partial<DownloadsBridgePlugin>) {
       }
       const raw = await callNative("downloads.exportToSaf", () =>
         plugin.downloadExportToSaf!(payload)
+      );
+      return sanitizeAndroidDownloadSnapshot(raw);
+    },
+
+    exportDirectoryToSaf: async (
+      options: DownloadExportDirectoryToSafOptions
+    ): Promise<AndroidDownloadSnapshot> => {
+      if (typeof plugin.downloadExportDirectoryToSaf !== "function") {
+        throw new NativeBridgeError(
+          "NOT_IMPLEMENTED",
+          "downloads.exportDirectoryToSaf",
+          'Native plugin method for "downloads.exportDirectoryToSaf" is not available.'
+        );
+      }
+      const payload: DownloadExportDirectoryToSafOptions = {
+        downloadId: options.downloadId,
+        sourceSubdir: options.sourceSubdir,
+        treeUri: options.treeUri,
+        folderName: options.folderName,
+      };
+      if (options.duplicatePolicy !== undefined) {
+        payload.duplicatePolicy = options.duplicatePolicy;
+      }
+      if (options.sourceKind !== undefined) {
+        payload.sourceKind = options.sourceKind;
+      }
+      const raw = await callNative("downloads.exportDirectoryToSaf", () =>
+        plugin.downloadExportDirectoryToSaf!(payload)
       );
       return sanitizeAndroidDownloadSnapshot(raw);
     },
@@ -1169,6 +1239,24 @@ export const androidBridge = {
       nativePlugin.openExternalUrl({ url })
     ),
 
+  openInAppBrowser: async (
+    options?: OpenInAppBrowserOptions
+  ): Promise<InAppBrowserResult> => {
+    const raw = await callNative("browser.openInApp", () =>
+      nativePlugin.openInAppBrowser(
+        options?.url ? { url: options.url } : {}
+      )
+    );
+    return {
+      closed: Boolean(raw?.closed),
+      selectedGameUrl:
+        typeof raw?.selectedGameUrl === "string" && raw.selectedGameUrl.trim()
+          ? raw.selectedGameUrl.trim()
+          : null,
+      openInstallHint: Boolean(raw?.openInstallHint),
+    };
+  },
+
   readAppLog: async (): Promise<string> => {
     const res = await callNative("files.readAppLog", () =>
       nativePlugin.readAppLog()
@@ -1245,6 +1333,7 @@ export const androidBridge = {
     ),
 
   exportDownloadToSaf: downloadsNative.exportToSaf,
+  exportDirectoryToSaf: downloadsNative.exportDirectoryToSaf,
   listInstalledAndroidFiles: downloadsNative.listInstalledFiles,
   cancelAndroidDownload: downloadsNative.cancel,
   listAndroidDownloads: downloadsNative.list,

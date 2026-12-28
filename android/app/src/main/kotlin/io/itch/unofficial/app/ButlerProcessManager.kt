@@ -664,10 +664,44 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         return callInternal(managed, trimmedMethod, params, clientRequestId, effectiveTimeout)
     }
 
+    private fun sendDownloadsDriveCancelBestEffort(managed: ManagedProcess) {
+        if (!managed.isProcessAlive() || managed.closed) {
+            return
+        }
+        val cancelId = nextRpcId.getAndIncrement()
+        val payload = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", cancelId)
+            .put("method", "Downloads.Drive.Cancel")
+            .put("params", JSONObject())
+        // Run off the caller thread so synchronous cancelRequest/cancelAllRequests never block.
+        Thread({
+            if (!managed.isProcessAlive() || managed.closed) {
+                return@Thread
+            }
+            try {
+                synchronized(managed.writeLock) {
+                    managed.writer.write(payload.toString())
+                    managed.writer.write("\n")
+                    managed.writer.flush()
+                }
+                Log.i(TAG, "Sent graceful Downloads.Drive.Cancel (id=$cancelId, gen=${managed.generation})")
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed sending Downloads.Drive.Cancel: ${t.message}")
+            }
+        }, "butler-drive-cancel-${managed.generation}").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
     fun cancelRequest(clientRequestId: String): Boolean {
         val mp = current ?: return false
         val rpcId = mp.pendingIdByClientId.remove(clientRequestId) ?: return false
         val pending = mp.pendingById.remove(rpcId) ?: return false
+        if (pending.method == "Downloads.Drive") {
+            sendDownloadsDriveCancelBestEffort(mp)
+        }
         pending.future.completeExceptionally(
             ButlerException(
                 CODE_CANCELLED,
@@ -680,6 +714,8 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
     /**
      * Cancels all currently in-flight Butler JSON-RPC calls (e.g., on user logout)
      * without shutting down the shared Butler daemon so subsequent sign-in stays fast.
+     * Sends a graceful `Downloads.Drive.Cancel` if a drive loop is active so the Go
+     * daemon does not keep an orphaned driver loop running after logout.
      */
     fun cancelAllRequests(reason: String = "Cancelled on sign-out"): Int {
         val mp = current ?: return 0
@@ -687,8 +723,12 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
         if (entries.isEmpty()) {
             return 0
         }
+        val hadActiveDrive = entries.any { it.method == "Downloads.Drive" }
         mp.pendingById.clear()
         mp.pendingIdByClientId.clear()
+        if (hadActiveDrive) {
+            sendDownloadsDriveCancelBestEffort(mp)
+        }
         entries.forEach { pending ->
             pending.future.completeExceptionally(
                 ButlerException(
@@ -783,6 +823,9 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
             val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - pending.startedAtNs)
             RpcCallResult(id = id, method = method, result = result, elapsedMs = elapsedMs)
         } catch (_: TimeoutException) {
+            if (method == "Downloads.Drive") {
+                sendDownloadsDriveCancelBestEffort(managed)
+            }
             val diag = ButlerRpcTimeoutPolicy.redactForLog(
                 "Butler RPC \"$method\" timed out after ${timeoutMs}ms " +
                     "(pid=${managed.pid}, exitCode=${managed.safeExitCode()}, stderrTail=${managed.stderrSnapshot()})."
@@ -943,7 +986,10 @@ class ButlerProcessManager private constructor(private val appContext: Context) 
 
         if (hasId && (msg.has("result") || msg.has("error"))) {
             val id = msg.optLong("id", Long.MIN_VALUE)
-            val pending = managed.pendingById.remove(id) ?: return
+            val pending = managed.pendingById.remove(id) ?: run {
+                Log.d(TAG, "Ignoring late or unsolicited Butler RPC response (id=$id, gen=${managed.generation})")
+                return
+            }
             if (pending.clientRequestId != null) {
                 managed.pendingIdByClientId.remove(pending.clientRequestId, id)
             }

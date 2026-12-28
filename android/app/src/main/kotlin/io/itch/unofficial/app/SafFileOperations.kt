@@ -1136,4 +1136,233 @@ class SafFileOperations(
             DeleteFileResult(ok = false, uri = child.uri.toString(), errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed deleting file.")
         }
     }
+
+    // -------------------------------------------------------------------------
+    // FULL-DIRECTORY SAF EXPORT HELPERS (Phase 3H+)
+    // -------------------------------------------------------------------------
+
+    data class EnsureDirectoryResult(
+        val ok: Boolean,
+        val directoryUri: Uri? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class ScopedFileResult(
+        val ok: Boolean,
+        val fileUri: Uri? = null,
+        val existed: Boolean = false,
+        val existingSizeBytes: Long = 0L,
+        val skipped: Boolean = false,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    /**
+     * Ensures nested subdirectories exist strictly inside the authorized SAF tree.
+     * Validates every path segment and refuses to replace a regular file with a folder.
+     */
+    fun ensureSubdirectory(
+        rawTreeUri: String?,
+        relativeDirPath: String,
+    ): EnsureDirectoryResult {
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = true)
+        if (auth is AuthorizedTree.Denied) {
+            return EnsureDirectoryResult(ok = false, errorCode = auth.errorCode, errorMessage = auth.errorMessage)
+        }
+        auth as AuthorizedTree.Ready
+
+        val cleaned = relativeDirPath.trim().trim('/')
+        if (cleaned.isEmpty()) {
+            return EnsureDirectoryResult(ok = true, directoryUri = auth.uri)
+        }
+        if (cleaned.contains('\\') || cleaned.contains(':')) {
+            return EnsureDirectoryResult(
+                ok = false,
+                errorCode = CODE_INVALID_NAME,
+                errorMessage = "Invalid directory path separators."
+            )
+        }
+
+        val segments = cleaned.split('/')
+        var currentDir: DocumentFile = auth.documentFile
+        return try {
+            for (seg in segments) {
+                val validSeg = validateDisplayName(seg)
+                    ?: return EnsureDirectoryResult(
+                        ok = false,
+                        errorCode = CODE_INVALID_NAME,
+                        errorMessage = "Invalid directory segment \"$seg\"."
+                    )
+                val existing = currentDir.findFile(validSeg)
+                val nextDir = if (existing != null) {
+                    if (!existing.isDirectory) {
+                        return EnsureDirectoryResult(
+                            ok = false,
+                            errorCode = CODE_FILE_EXISTS,
+                            errorMessage = "A file already exists where directory \"$validSeg\" is required."
+                        )
+                    }
+                    if (verifyChildDocumentInTree(auth.uri, existing.uri.toString()) == null) {
+                        return EnsureDirectoryResult(
+                            ok = false,
+                            errorCode = CODE_PERMISSION_DENIED,
+                            errorMessage = "Subdirectory URI escaped the authorized SAF tree."
+                        )
+                    }
+                    existing
+                } else {
+                    val created = currentDir.createDirectory(validSeg)
+                        ?: return EnsureDirectoryResult(
+                            ok = false,
+                            errorCode = CODE_PROVIDER_ERROR,
+                            errorMessage = "Document provider failed creating directory \"$validSeg\"."
+                        )
+                    if (verifyChildDocumentInTree(auth.uri, created.uri.toString()) == null) {
+                        return EnsureDirectoryResult(
+                            ok = false,
+                            errorCode = CODE_PROVIDER_ERROR,
+                            errorMessage = "Created directory URI escaped the authorized SAF tree."
+                        )
+                    }
+                    created
+                }
+                currentDir = nextDir
+            }
+            EnsureDirectoryResult(ok = true, directoryUri = currentDir.uri)
+        } catch (ex: SecurityException) {
+            EnsureDirectoryResult(ok = false, errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "SAF permission revoked creating folder.")
+        } catch (ex: FileNotFoundException) {
+            EnsureDirectoryResult(ok = false, errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "SAF parent directory missing.")
+        } catch (ex: Exception) {
+            EnsureDirectoryResult(ok = false, errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed creating SAF folder structure.")
+        }
+    }
+
+    /**
+     * Prepares a destination file strictly inside [parentDirUri] (which must belong
+     * to [rawTreeUri]). Supports explicit duplicate handling for full-directory game
+     * exports and retries: `"skip"`, `"replace"`, or `"error"`.
+     */
+    fun prepareExportFileInDirectory(
+        rawTreeUri: String?,
+        parentDirUri: Uri,
+        rawFileName: String,
+        mimeType: String,
+        duplicatePolicy: String,
+        expectedSizeBytes: Long,
+    ): ScopedFileResult {
+        val validName = validateDisplayName(rawFileName)
+            ?: return ScopedFileResult(
+                ok = false,
+                errorCode = CODE_INVALID_NAME,
+                errorMessage = "Invalid file name \"$rawFileName\"."
+            )
+
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = true)
+        if (auth is AuthorizedTree.Denied) {
+            return ScopedFileResult(ok = false, errorCode = auth.errorCode, errorMessage = auth.errorMessage)
+        }
+        auth as AuthorizedTree.Ready
+
+        if (parentDirUri != auth.uri && verifyChildDocumentInTree(auth.uri, parentDirUri.toString()) == null) {
+            return ScopedFileResult(
+                ok = false,
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = "Export subdirectory does not belong to the authorized SAF tree."
+            )
+        }
+
+        val parentDoc = DocumentFile.fromTreeUri(appContext, parentDirUri)
+            ?: return ScopedFileResult(
+                ok = false,
+                errorCode = CODE_MISSING_DOCUMENT,
+                errorMessage = "Could not open SAF export directory."
+            )
+
+        return try {
+            val existing = parentDoc.findFile(validName)
+            if (existing != null) {
+                if (existing.isDirectory) {
+                    return ScopedFileResult(
+                        ok = false,
+                        errorCode = CODE_FILE_EXISTS,
+                        errorMessage = "A directory with name \"$validName\" already exists."
+                    )
+                }
+                if (verifyChildDocumentInTree(auth.uri, existing.uri.toString()) == null) {
+                    return ScopedFileResult(
+                        ok = false,
+                        errorCode = CODE_PERMISSION_DENIED,
+                        errorMessage = "Existing file URI escaped the authorized SAF tree."
+                    )
+                }
+                val existingSize = try {
+                    existing.length().coerceAtLeast(0L)
+                } catch (_: Exception) {
+                    -1L
+                }
+                when (duplicatePolicy) {
+                    "skip" -> {
+                        if (existingSize == expectedSizeBytes && expectedSizeBytes >= 0L) {
+                            return ScopedFileResult(
+                                ok = true,
+                                fileUri = existing.uri,
+                                existed = true,
+                                existingSizeBytes = existingSize,
+                                skipped = true,
+                            )
+                        }
+                        // Size mismatch means prior copy was incomplete: overwrite safely inside game folder.
+                        return ScopedFileResult(
+                            ok = true,
+                            fileUri = existing.uri,
+                            existed = true,
+                            existingSizeBytes = existingSize,
+                            skipped = false,
+                        )
+                    }
+                    "replace" -> {
+                        return ScopedFileResult(
+                            ok = true,
+                            fileUri = existing.uri,
+                            existed = true,
+                            existingSizeBytes = existingSize,
+                            skipped = false,
+                        )
+                    }
+                    else -> {
+                        return ScopedFileResult(
+                            ok = false,
+                            errorCode = CODE_FILE_EXISTS,
+                            errorMessage = "File \"$validName\" already exists in the destination folder."
+                        )
+                    }
+                }
+            }
+
+            val created = parentDoc.createFile(mimeType, validName)
+                ?: return ScopedFileResult(
+                    ok = false,
+                    errorCode = CODE_PROVIDER_ERROR,
+                    errorMessage = "Document provider failed creating \"$validName\"."
+                )
+            if (verifyChildDocumentInTree(auth.uri, created.uri.toString()) == null) {
+                return ScopedFileResult(
+                    ok = false,
+                    errorCode = CODE_PROVIDER_ERROR,
+                    errorMessage = "Created file URI escaped the authorized SAF tree."
+                )
+            }
+            ScopedFileResult(ok = true, fileUri = created.uri, existed = false)
+        } catch (ex: SecurityException) {
+            ScopedFileResult(ok = false, errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "SAF permission revoked preparing file.")
+        } catch (ex: FileNotFoundException) {
+            ScopedFileResult(ok = false, errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "SAF directory disappeared.")
+        } catch (ex: Exception) {
+            ScopedFileResult(ok = false, errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed preparing SAF destination file.")
+        }
+    }
+
+    fun openChildOutputStream(uri: Uri): OutputStream? = openOutputStreamSafe(uri)
 }

@@ -943,3 +943,36 @@ body,
     flex: 1 1 100%;
   }
 }
+
+/* In-app itch.io browser launcher screen */
+.android-browser-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.android-browser-input {
+  flex: 1 1 220px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #141414;
+  color: var(--base-text, #f4f4f4);
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+.android-browser-input:focus {
+  outline: none;
+  border-color: var(--accent, #fa5c5c);
+}
+
+.android-browser-quicklinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+

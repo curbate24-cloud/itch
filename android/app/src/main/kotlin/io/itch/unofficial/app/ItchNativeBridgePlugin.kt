@@ -13,6 +13,8 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
+import io.itch.unofficial.app.browser.ItchBrowserActivity
+import io.itch.unofficial.app.browser.ItchBrowserSecurity
 import io.itch.unofficial.app.downloads.AndroidDownloadManager
 import io.itch.unofficial.app.game.HtmlGameActivity
 import io.itch.unofficial.app.game.HtmlGameSecurity
@@ -460,6 +462,7 @@ class ItchNativeBridgePlugin : Plugin() {
             put("safFileOperations", "implemented")
             put("androidDownloads", "implemented")
             put("htmlGameRunner", "implemented")
+            put("inAppBrowser", "implemented")
             put("oauthLogin", "implemented")
             put("getPathForFile", "unsupported")
             put("getGPUFeatureStatus", "unsupported")
@@ -649,6 +652,93 @@ class ItchNativeBridgePlugin : Plugin() {
                 )
             }
         }
+    }
+
+    @PluginMethod
+    fun openInAppBrowser(call: PluginCall) {
+        val rawUrl = call.getString("url")?.trim()
+        val validatedUrl = ItchBrowserSecurity.validateInitialUrl(rawUrl)
+        if (validatedUrl == null) {
+            rejectTyped(
+                call,
+                CODE_INVALID_URL,
+                "browser.openInApp",
+                "Only https:// itch.io URLs may open in the in-app browser."
+            )
+            return
+        }
+
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            rejectTyped(
+                call,
+                CODE_NO_HANDLER,
+                "browser.openInApp",
+                "No active Android activity available to open the in-app browser."
+            )
+            return
+        }
+
+        val intent = ItchBrowserActivity.createIntent(currentActivity, validatedUrl)
+        currentActivity.runOnUiThread {
+            if (destroyed || currentActivity.isFinishing || currentActivity.isDestroyed) {
+                rejectTyped(
+                    call,
+                    CODE_NO_HANDLER,
+                    "browser.openInApp",
+                    "Activity is no longer available to open the in-app browser."
+                )
+                return@runOnUiThread
+            }
+            try {
+                startActivityForResult(call, intent, "handleInAppBrowserResult")
+            } catch (ex: ActivityNotFoundException) {
+                rejectTyped(
+                    call,
+                    CODE_NO_HANDLER,
+                    "browser.openInApp",
+                    ex.message ?: "In-app browser activity is not available."
+                )
+            } catch (ex: SecurityException) {
+                rejectTyped(
+                    call,
+                    CODE_NO_HANDLER,
+                    "browser.openInApp",
+                    ex.message ?: "Android denied opening the in-app browser."
+                )
+            } catch (ex: IllegalStateException) {
+                rejectTyped(
+                    call,
+                    CODE_NO_HANDLER,
+                    "browser.openInApp",
+                    ex.message ?: "Unable to open the in-app browser in the current state."
+                )
+            }
+        }
+    }
+
+    @ActivityCallback
+    private fun handleInAppBrowserResult(call: PluginCall?, result: ActivityResult) {
+        if (call == null) return
+        val data = result.data
+        val selectedGameUrl = if (result.resultCode == Activity.RESULT_OK) {
+            data?.getStringExtra(ItchBrowserActivity.EXTRA_SELECTED_GAME_URL)
+                ?.trim()
+                ?.takeIf { ItchBrowserSecurity.extractGamePageInfo(it) != null }
+        } else {
+            null
+        }
+        val openInstallHint = if (selectedGameUrl != null) {
+            data?.getBooleanExtra(ItchBrowserActivity.EXTRA_OPEN_INSTALL_HINT, false) ?: false
+        } else {
+            false
+        }
+        call.resolve(
+            JSObject()
+                .put("closed", true)
+                .put("selectedGameUrl", selectedGameUrl ?: org.json.JSONObject.NULL)
+                .put("openInstallHint", openInstallHint)
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -1153,6 +1243,32 @@ class ItchNativeBridgePlugin : Plugin() {
                     mimeType = mimeType,
                     expectedSha256 = expectedSha256,
                     deleteStagedOnSuccess = deleteStagedOnSuccess,
+                    sourceKind = sourceKind,
+                )
+            )
+            call.resolve(JSObject.fromJSONObject(snapshot.toJson()))
+        }
+    }
+
+    @PluginMethod
+    fun downloadExportDirectoryToSaf(call: PluginCall) {
+        val downloadId = call.getString("downloadId").orEmpty()
+        val sourceSubdir = call.getString("sourceSubdir").orEmpty()
+        val treeUri = call.getString("treeUri").orEmpty()
+        val folderName = call.getString("folderName").orEmpty()
+        val duplicatePolicy = call.getString("duplicatePolicy")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: AndroidDownloadManager.DUPLICATE_POLICY_SKIP
+        val sourceKind = call.getString("sourceKind")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: AndroidDownloadManager.SOURCE_INSTALLS
+
+        runInBackground(call, "downloads.exportDirectoryToSaf") {
+            val snapshot = downloadManager.exportDirectoryToSaf(
+                AndroidDownloadManager.DirectoryExportRequest(
+                    downloadId = downloadId,
+                    sourceSubdir = sourceSubdir,
+                    treeUri = treeUri,
+                    folderName = folderName,
+                    duplicatePolicy = duplicatePolicy,
                     sourceKind = sourceKind,
                 )
             )

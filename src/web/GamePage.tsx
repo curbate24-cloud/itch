@@ -41,6 +41,19 @@ import {
   isHtmlUpload,
   resolveHtmlEntryPoint,
 } from "web/html-game";
+import {
+  applyDownloadSnapshotToAutoExportJob,
+  cancelAutoSafExport,
+  clearAutoExportJob,
+  enqueueAutoSafExport,
+  getAutoExportJobForGame,
+  getRelativeInstallSubdir,
+  retryAutoSafExport,
+  runAutoSafExportForGame,
+  subscribeAutoExportJobs,
+  type AutoSafExportJob,
+} from "web/auto-saf-export";
+import { openItchInAppBrowser } from "web/in-app-browser";
 import { isAndroidNative } from "web/native-bridge";
 import { sanitizeUserErrorMessage } from "web/reactors/downloads";
 import {
@@ -50,26 +63,7 @@ import {
 } from "web/saf-locations";
 import { getAuthEpoch, isEpochCurrent } from "web/session-lifecycle";
 
-export { formatUploadPlatformTags };
-
-export function getRelativeInstallSubdir(
-  installFolder: string | undefined,
-  installsPath: string | undefined
-): string | null {
-  if (!installFolder || !installsPath) {
-    return null;
-  }
-  const normalizedRoot = installsPath.replace(/\/+$/, "");
-  const normalizedFolder = installFolder.replace(/\/+$/, "");
-  if (!normalizedRoot || !normalizedFolder.startsWith(`${normalizedRoot}/`)) {
-    return null;
-  }
-  const rel = normalizedFolder.slice(normalizedRoot.length + 1);
-  if (!rel || rel.includes("..") || rel.includes("\\") || rel.includes(":")) {
-    return null;
-  }
-  return rel;
-}
+export { formatUploadPlatformTags, getRelativeInstallSubdir };
 
 function basename(relativePath: string): string {
   const idx = relativePath.lastIndexOf("/");
@@ -114,6 +108,9 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
   const [exportError, setExportError] = useState<string | null>(null);
   const [activeExport, setActiveExport] =
     useState<AndroidDownloadSnapshot | null>(null);
+  const [autoExportJob, setAutoExportJob] = useState<AutoSafExportJob | null>(
+    () => getAutoExportJobForGame(gameId)
+  );
 
   const pendingDownloads = useAppSelector((rs) =>
     getPendingForGame(rs.downloads, gameId)
@@ -297,6 +294,13 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
   }, [installedCave?.id]);
 
   useEffect(() => {
+    setAutoExportJob(getAutoExportJobForGame(gameId));
+    return subscribeAutoExportJobs((jobs) => {
+      setAutoExportJob(jobs.find((j) => j.gameId === gameId) ?? null);
+    });
+  }, [gameId]);
+
+  useEffect(() => {
     if (!isAndroidNative()) {
       return;
     }
@@ -305,7 +309,11 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
     downloads
       .addProgressListener((snapshot) => {
         if (!active) return;
-        if (snapshot.downloadId.startsWith(`game-${gameId}-export-`)) {
+        applyDownloadSnapshotToAutoExportJob(snapshot);
+        if (
+          snapshot.downloadId.startsWith(`game-${gameId}-export-`) ||
+          snapshot.downloadId.startsWith(`game-${gameId}-direxport-`)
+        ) {
           setActiveExport(snapshot);
         }
       })
@@ -337,19 +345,37 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
   const isDuplicateQueued = Boolean(activeDownload) || queueBusy;
 
   const handleConfirmInstall = useCallback(
-    (choice: { upload: Upload; exportSafUri: string | null }) => {
+    (choice: {
+      upload: Upload;
+      exportSafUri: string | null;
+      exportSafLabel: string | null;
+    }) => {
       if (!game || isDuplicateQueued) return;
       setInstallDialogOpen(false);
       setQueueBusy(true);
       if (choice.exportSafUri) {
         setSelectedSafUri(choice.exportSafUri);
-        setSecondaryFilesOpen(true);
-        dispatch(
-          actions.statusMessage({
-            message:
-              "Queued install in app-private storage. Use 'Optional SAF export' once finished to copy verified files.",
-          })
-        );
+        try {
+          enqueueAutoSafExport({
+            gameId: game.id,
+            gameTitle: game.title,
+            treeUri: choice.exportSafUri,
+            destinationLabel: choice.exportSafLabel ?? undefined,
+          });
+          dispatch(
+            actions.statusMessage({
+              message: `Downloading and verifying internally. Full game folder will export automatically to ${
+                choice.exportSafLabel || "your selected folder"
+              }.`,
+            })
+          );
+        } catch (err: any) {
+          setExportError(
+            err?.message || "Could not schedule automatic folder export."
+          );
+        }
+      } else {
+        clearAutoExportJob(game.id);
       }
       dispatch(
         actions.queueGameInstall({
@@ -361,6 +387,46 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
     },
     [dispatch, game, isDuplicateQueued]
   );
+
+  const handleExportWholeFolder = useCallback(async () => {
+    if (!game || !activeSafFolder?.uri || !installSubdir) return;
+    setExportError(null);
+    try {
+      enqueueAutoSafExport({
+        gameId: game.id,
+        gameTitle: game.title,
+        treeUri: activeSafFolder.uri,
+        destinationLabel: activeSafFolder.displayName,
+        caveId: installedCave?.id ?? null,
+        sourceSubdir: installSubdir,
+      });
+      await runAutoSafExportForGame(game.id, {
+        caveId: installedCave?.id,
+        sourceSubdir: installSubdir,
+        force: true,
+      });
+    } catch (err: any) {
+      setExportError(
+        sanitizeUserErrorMessage(err, "Could not start folder export.")
+      );
+    }
+  }, [activeSafFolder, game, installSubdir, installedCave?.id]);
+
+  const handleOpenInAppBrowser = useCallback(async () => {
+    if (!game?.url) return;
+    try {
+      await openItchInAppBrowser(game.url);
+    } catch (err: any) {
+      dispatch(
+        actions.statusMessage({
+          message: sanitizeUserErrorMessage(
+            err,
+            "Could not open store page in the in-app browser."
+          ),
+        })
+      );
+    }
+  }, [dispatch, game?.url]);
 
   const handlePlayHtmlGame = useCallback(async () => {
     if (!game || !installSubdir || !htmlEntryPoint || launching) return;
@@ -580,13 +646,22 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                 </Button>
               ) : null}
 
+              {isAndroidNative() && game.url ? (
+                <Button
+                  icon="earth"
+                  onClick={() => void handleOpenInAppBrowser()}
+                >
+                  View in app
+                </Button>
+              ) : null}
+
               <Button
                 icon="open"
                 onClick={() =>
                   dispatch(actions.openInExternalBrowser({ url: game.url }))
                 }
               >
-                Open store page
+                Open externally
               </Button>
             </div>
 
@@ -682,6 +757,135 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                 </Button>
               </div>
             </div>
+          </section>
+        ) : null}
+
+        {/* Automatic full-directory SAF export status */}
+        {autoExportJob ? (
+          <section
+            className={`android-panel${
+              autoExportJob.status === "failed"
+                ? " android-panel-error"
+                : autoExportJob.status === "completed"
+                ? " android-panel-success"
+                : autoExportJob.status === "exporting"
+                ? " android-panel-active"
+                : ""
+            }`}
+          >
+            <div className="android-panel-header">
+              <strong>
+                <Icon icon="folder-open" />{" "}
+                {autoExportJob.status === "pending"
+                  ? "Auto-export queued"
+                  : autoExportJob.status === "exporting"
+                  ? "Exporting game folder…"
+                  : autoExportJob.status === "completed"
+                  ? "Folder exported"
+                  : autoExportJob.status === "cancelled"
+                  ? "Folder export cancelled"
+                  : "Folder export failed"}
+              </strong>
+              <span className="android-muted">
+                {autoExportJob.destinationLabel} / {autoExportJob.folderName}
+              </span>
+            </div>
+
+            {autoExportJob.status === "pending" ? (
+              <p className="android-muted">
+                Once Butler finishes downloading and verifying, the entire game
+                folder will be copied automatically to{" "}
+                <strong>{autoExportJob.destinationLabel}</strong>.
+              </p>
+            ) : null}
+
+            {autoExportJob.status === "exporting" ? (
+              <>
+                <div className="android-progress-track">
+                  <div
+                    className="android-progress-fill"
+                    style={{
+                      width: `${
+                        autoExportJob.totalFiles > 0
+                          ? Math.max(
+                              2,
+                              Math.min(
+                                100,
+                                Math.round(
+                                  (autoExportJob.filesCompleted /
+                                    autoExportJob.totalFiles) *
+                                    100
+                                )
+                              )
+                            )
+                          : 5
+                      }%`,
+                    }}
+                  />
+                </div>
+                <div className="android-panel-row">
+                  <span className="android-muted">
+                    {autoExportJob.filesCompleted} / {autoExportJob.totalFiles}{" "}
+                    files
+                    {autoExportJob.currentFile
+                      ? ` · ${autoExportJob.currentFile}`
+                      : ""}
+                  </span>
+                  <Button
+                    icon="cross"
+                    onClick={() => void cancelAutoSafExport(game.id)}
+                  >
+                    Cancel export
+                  </Button>
+                </div>
+              </>
+            ) : null}
+
+            {autoExportJob.status === "completed" ? (
+              <p className="android-success-text">
+                Exported {autoExportJob.filesCompleted} /{" "}
+                {autoExportJob.totalFiles} files to{" "}
+                <strong>{autoExportJob.destinationLabel}</strong>/
+                {autoExportJob.folderName}. Verified internal copy is kept for
+                updates and management.
+              </p>
+            ) : null}
+
+            {autoExportJob.status === "failed" ||
+            autoExportJob.status === "cancelled" ? (
+              <>
+                <p
+                  className={
+                    autoExportJob.status === "failed"
+                      ? "android-error-text"
+                      : "android-muted"
+                  }
+                >
+                  {autoExportJob.errorMessage ||
+                    "Export did not complete. Your verified files remain safely saved inside the app."}
+                </p>
+                <div className="android-game-actions">
+                  <Button
+                    primary
+                    icon="repeat"
+                    onClick={() =>
+                      void retryAutoSafExport(game.id, {
+                        caveId: installedCave?.id,
+                        sourceSubdir: installSubdir ?? undefined,
+                      })
+                    }
+                  >
+                    Retry export
+                  </Button>
+                  <Button
+                    icon="cross"
+                    onClick={() => clearAutoExportJob(game.id)}
+                  >
+                    Dismiss
+                  </Button>
+                </div>
+              </>
+            ) : null}
           </section>
         ) : null}
 
@@ -804,13 +1008,28 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                       "No SAF export folder selected."
                     )}
                   </span>
-                  <Button
-                    icon="folder-open"
-                    disabled={loadingFiles}
-                    onClick={() => void handleAddSafFolder()}
-                  >
-                    {activeSafFolder ? "Add / Change folder" : "Choose folder"}
-                  </Button>
+                  <div className="android-game-actions">
+                    <Button
+                      primary
+                      icon="folder-open"
+                      disabled={
+                        loadingFiles ||
+                        !activeSafFolder ||
+                        !installSubdir ||
+                        autoExportJob?.status === "exporting"
+                      }
+                      onClick={() => void handleExportWholeFolder()}
+                    >
+                      Export full folder
+                    </Button>
+                    <Button
+                      icon="folder-open"
+                      disabled={loadingFiles}
+                      onClick={() => void handleAddSafFolder()}
+                    >
+                      {activeSafFolder ? "Add / Change folder" : "Choose folder"}
+                    </Button>
+                  </div>
                 </div>
 
                 {loadingFiles ? <LoadingCircle progress={-1} /> : null}

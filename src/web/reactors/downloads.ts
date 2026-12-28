@@ -28,6 +28,10 @@ import {
   type ButlerNotificationEvent,
 } from "../native-bridge";
 import {
+  getAutoExportJobForGame,
+  runAutoSafExportForGame,
+} from "../auto-saf-export";
+import {
   getAuthEpoch,
   isEpochCurrent,
   isSessionExpiredError,
@@ -37,6 +41,7 @@ export const ANDROID_DEFAULT_INSTALL_LOCATION_ID = "android-default";
 
 export const BUTLER_RPC_TIMEOUTS_MS = {
   downloadsDrive: 3_600_000,
+  downloadsDriveCancel: 5_000,
   checkUpdate: 180_000,
   installPlan: 60_000,
   defaultCall: 30_000,
@@ -46,6 +51,8 @@ export function getButlerRpcTimeoutMs(method: string): number {
   switch (method.trim()) {
     case "Downloads.Drive":
       return BUTLER_RPC_TIMEOUTS_MS.downloadsDrive;
+    case "Downloads.Drive.Cancel":
+      return BUTLER_RPC_TIMEOUTS_MS.downloadsDriveCancel;
     case "CheckUpdate":
       return BUTLER_RPC_TIMEOUTS_MS.checkUpdate;
     case "Install.GetUploads":
@@ -117,6 +124,7 @@ const defaultDeps: DownloadReactorDeps = {
 
 let activeDriveRequestId: string | null = null;
 let driveStartingOrRunning = false;
+let inFlightDriveCancel: Promise<void> | null = null;
 let inFlightDownloadsRefresh: Promise<void> | null = null;
 let inFlightCavesRefresh: Promise<void> | null = null;
 let inFlightUpdateCheck: Promise<void> | null = null;
@@ -671,14 +679,35 @@ export async function cancelAndroidDownloadsDrive(
 ): Promise<void> {
   const requestId = activeDriveRequestId;
   activeDriveRequestId = null;
-  driveStartingOrRunning = false;
   if (!requestId || !deps.isNativeAndroid()) {
+    driveStartingOrRunning = false;
     return;
   }
+  const cancelWork = Promise.allSettled([
+    // Send the real Butler protocol cancellation so the Go daemon stops its
+    // active Downloads.Drive loop instead of leaving it orphaned.
+    deps
+      .butlerdCall(
+        "Downloads.Drive.Cancel",
+        {},
+        { timeoutMs: BUTLER_RPC_TIMEOUTS_MS.downloadsDriveCancel }
+      )
+      .catch(() => {
+        // Non-fatal: Butler may already be idle or shutting down.
+      }),
+    deps.butlerCancel(requestId).catch(() => {
+      // Non-fatal: local request may have already resolved.
+    }),
+  ]).then(() => undefined);
+
+  inFlightDriveCancel = cancelWork;
   try {
-    await deps.butlerCancel(requestId);
-  } catch {
-    // Non-fatal: Butler may have already ended the drive call.
+    await cancelWork;
+  } finally {
+    driveStartingOrRunning = false;
+    if (inFlightDriveCancel === cancelWork) {
+      inFlightDriveCancel = null;
+    }
   }
 }
 
@@ -719,6 +748,16 @@ async function pollDrive(
     return;
   }
 
+  // Wait for any in-flight cancellation to settle before launching a new
+  // Downloads.Drive loop so two queue drivers never overlap inside Butler.
+  if (inFlightDriveCancel) {
+    await inFlightDriveCancel;
+    const latest = store.getState();
+    if (!latest.setup.done || !latest.profile.profile || latest.downloads.paused) {
+      return;
+    }
+  }
+
   if (driveStartingOrRunning) {
     return;
   }
@@ -745,13 +784,23 @@ async function pollDrive(
           void refreshAndroidDownloads(store, deps);
           // Only mark a game installed after Butler finishes and verifies it.
           void refreshAndroidCaves(store, deps);
-          if (params.download) {
+          const finishedDownload = params.download as Download | undefined;
+          if (finishedDownload) {
             store.dispatch(
               actions.downloadEnded({
-                download: params.download as Download,
+                download: finishedDownload,
                 events: params.events as InstallEvent[] | undefined,
               })
             );
+            const finishedGameId = Number(finishedDownload.game?.id ?? 0);
+            if (finishedGameId > 0) {
+              const pendingJob = getAutoExportJobForGame(finishedGameId);
+              if (pendingJob && pendingJob.status === "pending") {
+                void runAutoSafExportForGame(finishedGameId, {
+                  caveId: finishedDownload.caveId || undefined,
+                });
+              }
+            }
           }
           break;
         }
@@ -1003,6 +1052,7 @@ export function registerAndroidDownloadReactors(
 export function resetDownloadReactorStateForTests(): void {
   activeDriveRequestId = null;
   driveStartingOrRunning = false;
+  inFlightDriveCancel = null;
   inFlightDownloadsRefresh = null;
   inFlightCavesRefresh = null;
   inFlightUpdateCheck = null;

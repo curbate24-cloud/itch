@@ -99,6 +99,13 @@ class AndroidDownloadManager(
         val errorCode: String? = null,
         val errorMessage: String? = null,
         val updatedAtMs: Long = 0L,
+        val currentFile: String? = null,
+        val filesCompleted: Int = 0,
+        val totalFiles: Int = 0,
+        val failedCount: Int = 0,
+        val folderName: String? = null,
+        val treeUri: String? = null,
+        val sourceSubdir: String? = null,
     ) {
         fun toJson(): JSONObject = JSONObject()
             .put("downloadId", downloadId)
@@ -114,6 +121,13 @@ class AndroidDownloadManager(
             .put("errorCode", errorCode ?: JSONObject.NULL)
             .put("errorMessage", errorMessage ?: JSONObject.NULL)
             .put("updatedAtMs", updatedAtMs)
+            .put("currentFile", currentFile ?: JSONObject.NULL)
+            .put("filesCompleted", filesCompleted)
+            .put("totalFiles", totalFiles)
+            .put("failedCount", failedCount)
+            .put("folderName", folderName ?: JSONObject.NULL)
+            .put("treeUri", treeUri ?: JSONObject.NULL)
+            .put("sourceSubdir", sourceSubdir ?: JSONObject.NULL)
     }
 
     data class ExportRequest(
@@ -125,6 +139,15 @@ class AndroidDownloadManager(
         val expectedSha256: String? = null,
         val deleteStagedOnSuccess: Boolean = false,
         val sourceKind: String = SOURCE_STAGING,
+    )
+
+    data class DirectoryExportRequest(
+        val downloadId: String,
+        val sourceSubdir: String,
+        val treeUri: String,
+        val folderName: String,
+        val duplicatePolicy: String = DUPLICATE_POLICY_SKIP,
+        val sourceKind: String = SOURCE_INSTALLS,
     )
 
     data class RecoveryReport(
@@ -158,11 +181,45 @@ class AndroidDownloadManager(
             isCancelled: () -> Boolean,
             onProgress: (bytesCopied: Long) -> Unit,
         ): SafExportOutcome
+
+        fun ensureDirectory(
+            treeUri: String,
+            relativeDirPath: String,
+        ): SafDirectoryOutcome = SafDirectoryOutcome(
+            ok = false,
+            errorCode = SafFileOperations.CODE_PROVIDER_ERROR,
+            errorMessage = "Directory export is not supported by this exporter.",
+        )
+
+        fun exportFileToRelativePath(
+            treeUri: String,
+            rootFolderName: String,
+            relativeFilePath: String,
+            mimeType: String,
+            expectedSizeBytes: Long,
+            duplicatePolicy: String,
+            input: InputStream,
+            bufferSize: Int,
+            isCancelled: () -> Boolean,
+            onProgress: (bytesCopied: Long) -> Unit,
+        ): SafExportOutcome = SafExportOutcome(
+            ok = false,
+            errorCode = SafFileOperations.CODE_PROVIDER_ERROR,
+            errorMessage = "Directory export is not supported by this exporter.",
+        )
     }
+
+    data class SafDirectoryOutcome(
+        val ok: Boolean,
+        val directoryUri: String? = null,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
 
     data class SafExportOutcome(
         val ok: Boolean,
         val cancelled: Boolean = false,
+        val skipped: Boolean = false,
         val bytesCopied: Long = 0L,
         val sha256: String? = null,
         val destinationUri: String? = null,
@@ -558,6 +615,349 @@ class AndroidDownloadManager(
         return completed
     }
 
+    /**
+     * Automatically exports an entire verified game directory from app-private
+     * POSIX storage (`filesDir/butler/installs/<sourceSubdir>`) into a dedicated
+     * subfolder inside the user's persisted SAF `content://` tree URI.
+     *
+     * Guarantees:
+     * - Preserves relative nested directories and filenames.
+     * - Streams one file at a time with bounded memory and SHA-256 computation.
+     * - Emits live byte/file progress for download/verify/export UI.
+     * - Cleans up partial files on cancel or error and ALWAYS preserves the
+     *   verified app-private copy so the user can retry failed exports.
+     * - Never emits [DownloadPhase.COMPLETED] unless every file succeeds.
+     */
+    fun exportDirectoryToSaf(request: DirectoryExportRequest): DownloadSnapshot {
+        val downloadId = validateDownloadId(request.downloadId)
+            ?: return terminalError(
+                downloadId = request.downloadId.take(64),
+                displayName = request.folderName.take(128),
+                errorCode = CODE_INVALID_ARGUMENT,
+                errorMessage = "Invalid export identifier.",
+            )
+
+        val validFolderName = SafFileOperations.validateDisplayName(request.folderName)
+            ?: return terminalError(
+                downloadId = downloadId,
+                displayName = request.folderName.take(128),
+                errorCode = SafFileOperations.CODE_INVALID_NAME,
+                errorMessage = "Invalid destination folder name.",
+            )
+
+        val normalizedSubdir = request.sourceSubdir.trim().trim('/')
+        if (!isSafeRelativePath(normalizedSubdir)) {
+            return terminalError(
+                downloadId = downloadId,
+                displayName = validFolderName,
+                errorCode = CODE_INVALID_PATH,
+                errorMessage = "Source game directory must stay inside app-private storage.",
+            )
+        }
+
+        val duplicatePolicy = request.duplicatePolicy.trim().lowercase(Locale.ROOT)
+            .ifEmpty { DUPLICATE_POLICY_SKIP }
+        if (duplicatePolicy != DUPLICATE_POLICY_SKIP &&
+            duplicatePolicy != DUPLICATE_POLICY_REPLACE &&
+            duplicatePolicy != DUPLICATE_POLICY_ERROR
+        ) {
+            return terminalError(
+                downloadId = downloadId,
+                displayName = validFolderName,
+                errorCode = CODE_INVALID_ARGUMENT,
+                errorMessage = "Unsupported duplicate policy \"$duplicatePolicy\".",
+            )
+        }
+
+        val sourceKind = request.sourceKind.trim().ifEmpty { SOURCE_INSTALLS }
+        if (sourceKind != SOURCE_INSTALLS && sourceKind != SOURCE_STAGING) {
+            return terminalError(
+                downloadId = downloadId,
+                displayName = validFolderName,
+                errorCode = CODE_INVALID_ARGUMENT,
+                errorMessage = "Unsupported export source kind.",
+            )
+        }
+
+        val sourceStore = if (sourceKind == SOURCE_INSTALLS) installsStore else stagingStore
+        if (sourceStore == null) {
+            return terminalError(
+                downloadId = downloadId,
+                displayName = validFolderName,
+                errorCode = CODE_STAGED_FILE_MISSING,
+                errorMessage = "App-private storage store is unavailable.",
+            )
+        }
+
+        val treeUri = request.treeUri.trim()
+        if (!treeUri.lowercase(Locale.ROOT).startsWith("content://")) {
+            return terminalError(
+                downloadId = downloadId,
+                displayName = validFolderName,
+                errorCode = SafFileOperations.CODE_INVALID_URI,
+                errorMessage = "Destination must be an Android SAF content:// folder URI.",
+            )
+        }
+
+        val cancelFlag = AtomicBoolean(false)
+        val startedMs = clock()
+        val initial = DownloadSnapshot(
+            downloadId = downloadId,
+            displayName = validFolderName,
+            phase = DownloadPhase.PREPARING,
+            updatedAtMs = startedMs,
+            folderName = validFolderName,
+            treeUri = treeUri,
+            sourceSubdir = normalizedSubdir,
+        )
+        val entry = ActiveEntry(cancelFlag, initial)
+        val previous = entries.putIfAbsent(downloadId, entry)
+        if (previous != null) {
+            if (!previous.snapshot.phase.isTerminal()) {
+                return terminalError(
+                    downloadId = downloadId,
+                    displayName = validFolderName,
+                    errorCode = CODE_ALREADY_ACTIVE,
+                    errorMessage = "A directory export with this identifier is already active.",
+                )
+            }
+            entries[downloadId] = entry
+        }
+        publish(entry, initial)
+
+        if (cancelFlag.get()) {
+            return cancel(entry)
+        }
+
+        val files = try {
+            sourceStore.listFiles(normalizedSubdir, MAX_EXPORT_FILES)
+        } catch (ex: Exception) {
+            return fail(
+                entry,
+                errorCode = CODE_STAGED_FILE_MISSING,
+                errorMessage = ex.message ?: "Failed scanning installed game directory.",
+            )
+        }
+        if (files.isEmpty()) {
+            return fail(
+                entry,
+                errorCode = CODE_STAGED_FILE_MISSING,
+                errorMessage = "No verified files found in the installed game folder.",
+            )
+        }
+
+        val totalBytes = files.fold(0L) { acc, item -> acc + item.sizeBytes.coerceAtLeast(0L) }
+        val storage = storageProbe.query()
+        if (storage.availableBytes > 0L && totalBytes > 0L &&
+            storage.availableBytes < totalBytes + MIN_FREE_HEADROOM_BYTES
+        ) {
+            return fail(
+                entry,
+                totalBytes = totalBytes,
+                errorCode = CODE_INSUFFICIENT_STORAGE,
+                errorMessage = "Not enough free storage to export this game folder safely.",
+            )
+        }
+
+        val rootOutcome = safExporter.ensureDirectory(treeUri, validFolderName)
+        if (!rootOutcome.ok) {
+            return fail(
+                entry,
+                totalBytes = totalBytes,
+                errorCode = rootOutcome.errorCode ?: SafFileOperations.CODE_PROVIDER_ERROR,
+                errorMessage = rootOutcome.errorMessage ?: "Could not access destination SAF folder.",
+            )
+        }
+
+        val rootPrefix = "$normalizedSubdir/"
+        var completedBytes = 0L
+        var filesCompleted = 0
+        var lastEmitMs = startedMs
+        val totalFiles = files.size
+
+        publish(
+            entry,
+            entry.snapshot.copy(
+                phase = DownloadPhase.EXPORTING,
+                totalBytes = totalBytes,
+                totalFiles = totalFiles,
+                filesCompleted = 0,
+                bytesTransferred = 0L,
+                progress = 0.0,
+                destinationUri = rootOutcome.directoryUri,
+                updatedAtMs = clock(),
+            )
+        )
+
+        for (fileEntry in files) {
+            if (cancelFlag.get()) {
+                return cancel(
+                    entry,
+                    bytesTransferred = completedBytes,
+                    totalBytes = totalBytes,
+                    partialCleanedUp = true,
+                )
+            }
+
+            val relInsideGame = if (fileEntry.relativePath.startsWith(rootPrefix)) {
+                fileEntry.relativePath.removePrefix(rootPrefix)
+            } else {
+                fileEntry.relativePath
+            }
+            if (!isSafeRelativePath(relInsideGame)) {
+                return fail(
+                    entry,
+                    bytesTransferred = completedBytes,
+                    totalBytes = totalBytes,
+                    errorCode = CODE_INVALID_PATH,
+                    errorMessage = "Skipped unsafe relative path inside game folder.",
+                )
+            }
+
+            val handle = sourceStore.resolveStagedFile(fileEntry.relativePath)
+                ?: return fail(
+                    entry,
+                    bytesTransferred = completedBytes,
+                    totalBytes = totalBytes,
+                    errorCode = CODE_STAGED_FILE_MISSING,
+                    errorMessage = "Missing source file \"$relInsideGame\" during export.",
+                )
+
+            val fileName = relInsideGame.substringAfterLast('/')
+            val mimeType = guessMimeType(fileName)
+            val fileBaseBytes = completedBytes
+            val outcome = try {
+                handle.openInputStream().use { input ->
+                    safExporter.exportFileToRelativePath(
+                        treeUri = treeUri,
+                        rootFolderName = validFolderName,
+                        relativeFilePath = relInsideGame,
+                        mimeType = mimeType,
+                        expectedSizeBytes = handle.sizeBytes,
+                        duplicatePolicy = duplicatePolicy,
+                        input = input,
+                        bufferSize = bufferSizeBytes,
+                        isCancelled = { cancelFlag.get() },
+                        onProgress = { copiedThisFile ->
+                            val now = clock()
+                            if (now - lastEmitMs >= progressEmitIntervalMs) {
+                                lastEmitMs = now
+                                val totalCopied = (fileBaseBytes + copiedThisFile).coerceAtMost(maxOf(totalBytes, fileBaseBytes + copiedThisFile))
+                                val elapsedSec = ((now - startedMs).coerceAtLeast(1L)) / 1000.0
+                                val pct = if (totalBytes > 0L) (totalCopied.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 0.999) else 0.0
+                                publish(
+                                    entry,
+                                    entry.snapshot.copy(
+                                        phase = DownloadPhase.EXPORTING,
+                                        bytesTransferred = totalCopied,
+                                        totalBytes = totalBytes,
+                                        progress = pct,
+                                        bps = totalCopied.toDouble() / elapsedSec,
+                                        currentFile = relInsideGame,
+                                        filesCompleted = filesCompleted,
+                                        totalFiles = totalFiles,
+                                        updatedAtMs = now,
+                                    )
+                                )
+                            }
+                        },
+                    )
+                }
+            } catch (ex: SecurityException) {
+                SafExportOutcome(
+                    ok = false,
+                    errorCode = SafFileOperations.CODE_PERMISSION_DENIED,
+                    errorMessage = ex.message ?: "SAF permission was revoked while exporting \"$relInsideGame\".",
+                )
+            } catch (ex: IOException) {
+                val code = classifyIoErrorCode(ex.message)
+                SafExportOutcome(
+                    ok = false,
+                    errorCode = code,
+                    errorMessage = if (code == CODE_INSUFFICIENT_STORAGE) {
+                        "Insufficient storage while exporting \"$relInsideGame\"."
+                    } else {
+                        ex.message ?: "I/O error exporting \"$relInsideGame\"."
+                    },
+                )
+            } catch (ex: Exception) {
+                SafExportOutcome(
+                    ok = false,
+                    errorCode = SafFileOperations.CODE_PROVIDER_ERROR,
+                    errorMessage = ex.message ?: "Unexpected error exporting \"$relInsideGame\".",
+                )
+            }
+
+            if (outcome.cancelled) {
+                return cancel(
+                    entry,
+                    bytesTransferred = fileBaseBytes + outcome.bytesCopied,
+                    totalBytes = totalBytes,
+                    partialCleanedUp = outcome.partialCleanedUp,
+                )
+            }
+            if (!outcome.ok) {
+                val failedSnapshot = entry.snapshot.copy(
+                    phase = DownloadPhase.FAILED,
+                    bytesTransferred = fileBaseBytes + outcome.bytesCopied,
+                    totalBytes = totalBytes,
+                    progress = if (totalBytes > 0L) ((fileBaseBytes + outcome.bytesCopied).toDouble() / totalBytes.toDouble()).coerceIn(0.0, 0.99) else 0.0,
+                    bps = 0.0,
+                    currentFile = relInsideGame,
+                    filesCompleted = filesCompleted,
+                    totalFiles = totalFiles,
+                    failedCount = 1,
+                    partialCleanedUp = outcome.partialCleanedUp,
+                    errorCode = outcome.errorCode ?: SafFileOperations.CODE_IO_ERROR,
+                    errorMessage = outcome.errorMessage ?: "Export failed on \"$relInsideGame\". Verified app-private copy was kept.",
+                    updatedAtMs = clock(),
+                )
+                publish(entry, failedSnapshot)
+                return failedSnapshot
+            }
+
+            completedBytes += if (outcome.skipped) handle.sizeBytes.coerceAtLeast(0L) else outcome.bytesCopied
+            filesCompleted++
+            val now = clock()
+            val elapsedSec = ((now - startedMs).coerceAtLeast(1L)) / 1000.0
+            publish(
+                entry,
+                entry.snapshot.copy(
+                    phase = DownloadPhase.EXPORTING,
+                    bytesTransferred = completedBytes,
+                    totalBytes = maxOf(totalBytes, completedBytes),
+                    progress = if (totalFiles > 0) (filesCompleted.toDouble() / totalFiles.toDouble()).coerceIn(0.0, 0.999) else 0.0,
+                    bps = completedBytes.toDouble() / elapsedSec,
+                    currentFile = relInsideGame,
+                    filesCompleted = filesCompleted,
+                    totalFiles = totalFiles,
+                    failedCount = 0,
+                    updatedAtMs = now,
+                )
+            )
+        }
+
+        val now = clock()
+        val elapsedSec = ((now - startedMs).coerceAtLeast(1L)) / 1000.0
+        val completed = entry.snapshot.copy(
+            phase = DownloadPhase.COMPLETED,
+            bytesTransferred = completedBytes,
+            totalBytes = maxOf(totalBytes, completedBytes),
+            progress = 1.0,
+            bps = completedBytes.toDouble() / elapsedSec,
+            destinationUri = rootOutcome.directoryUri,
+            currentFile = null,
+            filesCompleted = filesCompleted,
+            totalFiles = totalFiles,
+            failedCount = 0,
+            errorCode = null,
+            errorMessage = null,
+            updatedAtMs = now,
+        )
+        publish(entry, completed)
+        return completed
+    }
+
     private data class PreCheckResult(
         val ok: Boolean,
         val cancelled: Boolean = false,
@@ -684,9 +1084,14 @@ class AndroidDownloadManager(
         const val MIN_FREE_HEADROOM_BYTES = 1024L * 1024L // 1 MiB safety buffer
         const val MAX_DOWNLOAD_ID_LENGTH = 128
         const val MAX_LISTED_FILES = 200
+        const val MAX_EXPORT_FILES = 10_000
 
         const val SOURCE_STAGING = "staging"
         const val SOURCE_INSTALLS = "installs"
+
+        const val DUPLICATE_POLICY_SKIP = "skip"
+        const val DUPLICATE_POLICY_REPLACE = "replace"
+        const val DUPLICATE_POLICY_ERROR = "error"
 
         const val CODE_INVALID_ARGUMENT = "INVALID_ARGUMENT"
         const val CODE_INVALID_PATH = "INVALID_PATH"
@@ -734,6 +1139,30 @@ class AndroidDownloadManager(
 
         internal fun classifyIoErrorCode(message: String?): String =
             if (isOutOfSpaceMessage(message)) CODE_INSUFFICIENT_STORAGE else SafFileOperations.CODE_IO_ERROR
+
+        internal fun guessMimeType(fileName: String): String {
+            return when (fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)) {
+                "html", "htm" -> "text/html"
+                "js", "mjs" -> "application/javascript"
+                "css" -> "text/css"
+                "json" -> "application/json"
+                "wasm" -> "application/wasm"
+                "png" -> "image/png"
+                "jpg", "jpeg" -> "image/jpeg"
+                "gif" -> "image/gif"
+                "svg" -> "image/svg+xml"
+                "webp" -> "image/webp"
+                "mp3" -> "audio/mpeg"
+                "ogg" -> "audio/ogg"
+                "wav" -> "audio/wav"
+                "mp4" -> "video/mp4"
+                "webm" -> "video/webm"
+                "txt", "md" -> "text/plain"
+                "zip" -> "application/zip"
+                "apk" -> "application/vnd.android.package-archive"
+                else -> "application/octet-stream"
+            }
+        }
 
         fun createDefault(
             context: Context,
@@ -1031,6 +1460,200 @@ class AndroidDownloadManager(
                         ok = true,
                         bytesCopied = totalBytes,
                         sha256 = sha,
+                        destinationUri = destUri.toString(),
+                    )
+                }
+            } catch (ex: SecurityException) {
+                val cleaned = cleanupNewDest()
+                SafExportOutcome(
+                    ok = false,
+                    bytesCopied = totalBytes,
+                    partialCleanedUp = cleaned,
+                    errorCode = SafFileOperations.CODE_PERMISSION_DENIED,
+                    errorMessage = ex.message ?: "SAF permission revoked during export.",
+                )
+            } catch (ex: IOException) {
+                val cleaned = cleanupNewDest()
+                val code = classifyIoErrorCode(ex.message)
+                SafExportOutcome(
+                    ok = false,
+                    bytesCopied = totalBytes,
+                    partialCleanedUp = cleaned,
+                    errorCode = code,
+                    errorMessage = if (code == CODE_INSUFFICIENT_STORAGE) {
+                        "Insufficient storage while writing to SAF directory."
+                    } else {
+                        ex.message ?: "I/O error writing to SAF directory."
+                    },
+                )
+            } catch (ex: Exception) {
+                val cleaned = cleanupNewDest()
+                SafExportOutcome(
+                    ok = false,
+                    bytesCopied = totalBytes,
+                    partialCleanedUp = cleaned,
+                    errorCode = SafFileOperations.CODE_PROVIDER_ERROR,
+                    errorMessage = ex.message ?: "Unexpected error writing to SAF directory.",
+                )
+            }
+        }
+
+        override fun ensureDirectory(
+            treeUri: String,
+            relativeDirPath: String,
+        ): SafDirectoryOutcome {
+            val res = safFileOps.ensureSubdirectory(treeUri, relativeDirPath)
+            return SafDirectoryOutcome(
+                ok = res.ok,
+                directoryUri = res.directoryUri?.toString(),
+                errorCode = res.errorCode,
+                errorMessage = res.errorMessage,
+            )
+        }
+
+        override fun exportFileToRelativePath(
+            treeUri: String,
+            rootFolderName: String,
+            relativeFilePath: String,
+            mimeType: String,
+            expectedSizeBytes: Long,
+            duplicatePolicy: String,
+            input: InputStream,
+            bufferSize: Int,
+            isCancelled: () -> Boolean,
+            onProgress: (bytesCopied: Long) -> Unit,
+        ): SafExportOutcome {
+            val validation = safManager.validateDirectory(treeUri)
+            if (!validation.valid || !validation.hasPersistedWrite || !validation.canWrite) {
+                return SafExportOutcome(
+                    ok = false,
+                    errorCode = validation.errorCode ?: SafFileOperations.CODE_PERMISSION_DENIED,
+                    errorMessage = validation.errorMessage ?: "Selected SAF directory is not writable.",
+                )
+            }
+            val parsedTree = SafDirectoryManager.validateContentUriString(validation.uri)
+                ?: return SafExportOutcome(
+                    ok = false,
+                    errorCode = SafFileOperations.CODE_INVALID_URI,
+                    errorMessage = "Validated SAF tree URI could not be parsed.",
+                )
+
+            val lastSlash = relativeFilePath.lastIndexOf('/')
+            val parentRel = if (lastSlash >= 0) {
+                "$rootFolderName/${relativeFilePath.substring(0, lastSlash)}"
+            } else {
+                rootFolderName
+            }
+            val fileName = if (lastSlash >= 0) relativeFilePath.substring(lastSlash + 1) else relativeFilePath
+
+            val parentOutcome = safFileOps.ensureSubdirectory(validation.uri, parentRel)
+            val parentDirUri = parentOutcome.directoryUri
+            if (!parentOutcome.ok || parentDirUri == null) {
+                return SafExportOutcome(
+                    ok = false,
+                    errorCode = parentOutcome.errorCode ?: SafFileOperations.CODE_PROVIDER_ERROR,
+                    errorMessage = parentOutcome.errorMessage ?: "Could not create SAF folder \"$parentRel\".",
+                )
+            }
+
+            val prepared = safFileOps.prepareExportFileInDirectory(
+                rawTreeUri = validation.uri,
+                parentDirUri = parentDirUri,
+                rawFileName = fileName,
+                mimeType = mimeType,
+                duplicatePolicy = duplicatePolicy,
+                expectedSizeBytes = expectedSizeBytes,
+            )
+            if (!prepared.ok || prepared.fileUri == null) {
+                return SafExportOutcome(
+                    ok = false,
+                    errorCode = prepared.errorCode ?: SafFileOperations.CODE_PROVIDER_ERROR,
+                    errorMessage = prepared.errorMessage ?: "Could not prepare SAF file \"$relativeFilePath\".",
+                )
+            }
+            if (prepared.skipped) {
+                return SafExportOutcome(
+                    ok = true,
+                    skipped = true,
+                    bytesCopied = prepared.existingSizeBytes.coerceAtLeast(0L),
+                    destinationUri = prepared.fileUri.toString(),
+                )
+            }
+
+            val destUri = prepared.fileUri
+            val cleanupNewDest: () -> Boolean = cleanup@{
+                // Only delete newly created partial files (never pre-existing user files).
+                if (prepared.existed) {
+                    return@cleanup false
+                }
+                if (safFileOps.verifyChildDocumentInTree(parsedTree, destUri.toString()) == null) {
+                    return@cleanup false
+                }
+                try {
+                    DocumentFile.fromSingleUri(appContext, destUri)?.delete() == true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+
+            val outStream = try {
+                safFileOps.openChildOutputStream(destUri)
+            } catch (ex: SecurityException) {
+                val cleaned = cleanupNewDest()
+                return SafExportOutcome(
+                    ok = false,
+                    partialCleanedUp = cleaned,
+                    errorCode = SafFileOperations.CODE_PERMISSION_DENIED,
+                    errorMessage = ex.message ?: "Permission revoked opening destination file.",
+                )
+            } catch (ex: Exception) {
+                val cleaned = cleanupNewDest()
+                return SafExportOutcome(
+                    ok = false,
+                    partialCleanedUp = cleaned,
+                    errorCode = SafFileOperations.CODE_IO_ERROR,
+                    errorMessage = ex.message ?: "Failed opening destination output stream.",
+                )
+            } ?: run {
+                val cleaned = cleanupNewDest()
+                return SafExportOutcome(
+                    ok = false,
+                    partialCleanedUp = cleaned,
+                    errorCode = SafFileOperations.CODE_IO_ERROR,
+                    errorMessage = "Document provider returned null OutputStream.",
+                )
+            }
+
+            val buffer = ByteArray(bufferSize)
+            val digest = MessageDigest.getInstance("SHA-256")
+            var totalBytes = 0L
+            return try {
+                outStream.use { stream ->
+                    while (true) {
+                        if (isCancelled()) {
+                            val cleaned = cleanupNewDest()
+                            return@use SafExportOutcome(
+                                ok = false,
+                                cancelled = true,
+                                bytesCopied = totalBytes,
+                                partialCleanedUp = cleaned,
+                                errorCode = SafFileOperations.CODE_CANCELLED,
+                                errorMessage = "Directory export cancelled.",
+                            )
+                        }
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        stream.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        totalBytes += read.toLong()
+                        onProgress(totalBytes)
+                    }
+                    stream.flush()
+                    SafExportOutcome(
+                        ok = true,
+                        bytesCopied = totalBytes,
+                        sha256 = SafFileOperations.toHex(digest.digest()),
                         destinationUri = destUri.toString(),
                     )
                 }

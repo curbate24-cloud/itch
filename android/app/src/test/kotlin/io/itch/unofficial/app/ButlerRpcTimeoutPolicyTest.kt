@@ -30,6 +30,14 @@ class ButlerRpcTimeoutPolicyTest {
             ButlerRpcTimeoutPolicy.HEALTH_TIMEOUT_MS,
             ButlerRpcTimeoutPolicy.resolveTimeoutMs("Version.Get", null)
         )
+        assertEquals(
+            ButlerRpcTimeoutPolicy.SHUTDOWN_TIMEOUT_MS,
+            ButlerRpcTimeoutPolicy.resolveTimeoutMs("Downloads.Drive.Cancel", null)
+        )
+        assertEquals(
+            ButlerRpcTimeoutPolicy.HEALTH_TIMEOUT_MS,
+            ButlerRpcTimeoutPolicy.resolveTimeoutMs("Downloads.Drive.Cancel", 99_999_999L)
+        )
     }
 
     @Test
