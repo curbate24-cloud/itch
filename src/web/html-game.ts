@@ -17,12 +17,21 @@ export interface GroupedInstallUploads {
 }
 
 /**
- * Identifies genuine HTML5 / browser game uploads using itch.io's `Upload.type`.
+ * Identifies genuine HTML5 / browser game uploads using itch.io's `Upload.type`
+ * (or standalone `.html`/`.htm` single-file uploads).
  * Intentionally does NOT treat arbitrary `.zip` archives as HTML games.
  */
 export function isHtmlUpload(upload: Upload | undefined | null): boolean {
   if (!upload) return false;
-  return upload.type === UploadType.HTML;
+  if (upload.type === UploadType.HTML) return true;
+  const filename = (upload.filename || "").trim().toLowerCase();
+  const hasDesktopPlatform = Boolean(
+    upload.platforms?.windows || upload.platforms?.linux || upload.platforms?.osx
+  );
+  if (!hasDesktopPlatform && (filename.endsWith(".html") || filename.endsWith(".htm"))) {
+    return true;
+  }
+  return false;
 }
 
 export function isApkUpload(upload: Upload | undefined | null): boolean {
@@ -126,14 +135,38 @@ export function groupUploadsForInstallDialog(
   return { primary, other };
 }
 
+const DOC_HTML_BASENAMES = new Set([
+  "readme.html",
+  "readme.htm",
+  "license.html",
+  "license.htm",
+  "licence.html",
+  "licence.htm",
+  "changelog.html",
+  "changelog.htm",
+  "credits.html",
+  "credits.htm",
+  "manual.html",
+  "manual.htm",
+  "help.html",
+  "help.htm",
+  "third-party-notices.html",
+]);
+
+function htmlBasename(relPath: string): string {
+  const idx = relPath.lastIndexOf("/");
+  return (idx >= 0 ? relPath.slice(idx + 1) : relPath).toLowerCase();
+}
+
 /**
  * Safely picks an HTML entry point from an installed game's relative file list.
  * Preference order:
- * 1. root `index.html` / `index.htm`
+ * 1. root `index.html` / `index.htm` (case-insensitive, original casing preserved)
  * 2. shallowest `<dir>/index.html` / `<dir>/index.htm`
- * 3. sole `.html` / `.htm` file in the package
+ * 3. sole non-documentation `.html` / `.htm` file in the package
+ * 4. sole `.html` / `.htm` file overall
  *
- * Rejects traversal paths (`..`, backslashes, absolute paths).
+ * Rejects traversal paths (`..`, backslashes, absolute drive/scheme colons).
  */
 export function resolveHtmlEntryPoint(
   files: AndroidInstalledFile[]
@@ -142,6 +175,13 @@ export function resolveHtmlEntryPoint(
     .map((f) => (f?.relativePath || "").trim().replace(/^\/+/, ""))
     .filter((rel) => {
       if (!rel || rel.includes("..") || rel.includes("\\") || rel.includes(":")) {
+        return false;
+      }
+      if (/[\u0000-\u001F\u007F]/.test(rel)) {
+        return false;
+      }
+      const segments = rel.split("/");
+      if (segments.some((seg) => !seg || seg === "." || seg === "..")) {
         return false;
       }
       const lower = rel.toLowerCase();
@@ -174,9 +214,17 @@ export function resolveHtmlEntryPoint(
     return nestedIndexes[0];
   }
 
+  const nonDocHtmlFiles = safeHtmlFiles.filter(
+    (rel) => !DOC_HTML_BASENAMES.has(htmlBasename(rel))
+  );
+  if (nonDocHtmlFiles.length === 1) {
+    return nonDocHtmlFiles[0];
+  }
+
   if (safeHtmlFiles.length === 1) {
     return safeHtmlFiles[0];
   }
 
   return null;
 }
+

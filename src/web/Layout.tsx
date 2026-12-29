@@ -23,6 +23,10 @@ import {
   type ActiveContextMenu,
 } from "./navigation-helpers";
 import { toButlerProfile } from "./oauth-login-model";
+import {
+  setEmbeddedBrowserOverlayState,
+  tryConsumeEmbeddedBrowserBack,
+} from "./embedded-browser-state";
 import { createForegroundResumer, resolveBackAction } from "./session-lifecycle";
 
 /**
@@ -151,6 +155,16 @@ const Layout = () => {
     return subscribeContextMenu((menu) => setContextMenu(menu));
   }, []);
 
+  // Hide the native Android embedded WebView whenever any HTML overlay
+  // (modal dialog, mobile drawer, or context menu) is active.
+  useEffect(() => {
+    setEmbeddedBrowserOverlayState({
+      hasModal,
+      drawerOpen,
+      menuOpen: Boolean(contextMenu),
+    });
+  }, [hasModal, drawerOpen, contextMenu]);
+
   // Close mobile drawer and menus whenever the user navigates to a new page/tab.
   useEffect(() => {
     setDrawerOpen(false);
@@ -273,6 +287,9 @@ const Layout = () => {
           setDrawerOpen(false);
           return true;
         case "go_back":
+          if (tryConsumeEmbeddedBrowserBack()) {
+            return true;
+          }
           handleGoBack();
           return true;
         case "exit":

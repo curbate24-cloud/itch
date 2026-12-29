@@ -224,6 +224,20 @@ export function buildAndroidGameContextMenuTemplate(params: {
     },
   ];
 
+  items.push({
+    id: "android-game-collections",
+    label: "Add to Collection",
+    action: actions.openGameCollectionsDialog({ gameId: game.id }),
+  });
+
+  if (isInstalled) {
+    items.push({
+      id: "android-game-manage",
+      label: "Manage Game",
+      action: actions.manageGame({ game }),
+    });
+  }
+
   if (game.url && /^https?:\/\//i.test(game.url)) {
     items.push({
       id: "android-game-store",

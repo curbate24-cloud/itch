@@ -237,4 +237,72 @@ object ItchBrowserSecurity {
         val cleaned = rawUrl.trim().replace(Regex("[\\r\\n\\u0000]+"), "")
         return cleaned.removePrefix("https://").removePrefix("http://")
     }
+
+    /**
+     * Extracts a positive numeric itch.io game ID from a `<meta name="itch:path">`
+     * value returned as a JSON string by `WebView.evaluateJavascript`.
+     * Accepts only strict `games/<digits>` (with optional surrounding quotes).
+     */
+    fun extractGameIdFromMeta(rawValue: String?): Long? {
+        if (rawValue.isNullOrBlank()) return null
+        val cleaned = rawValue.trim()
+            .removeSurrounding("\"")
+            .trim()
+        if (cleaned.isEmpty() || cleaned == "null" || hasControlChars(cleaned)) {
+            return null
+        }
+        val match = Regex("^games/(\\d+)$").matchEntire(cleaned) ?: return null
+        val id = match.groupValues[1].toLongOrNull() ?: return null
+        return if (id > 0L) id else null
+    }
+
+    data class PixelBounds(
+        val left: Int,
+        val top: Int,
+        val width: Int,
+        val height: Int,
+    )
+
+    /**
+     * Converts CSS pixel viewport coordinates into safe Android pixel bounds
+     * clamped to the host container dimensions. Returns null if the box is empty.
+     */
+    fun sanitizeViewportBounds(
+        xCss: Double,
+        yCss: Double,
+        widthCss: Double,
+        heightCss: Double,
+        scale: Double,
+        containerWidth: Int,
+        containerHeight: Int,
+    ): PixelBounds? {
+        if (containerWidth <= 0 || containerHeight <= 0) return null
+        if (!xCss.isFinite() || !yCss.isFinite() || !widthCss.isFinite() || !heightCss.isFinite()) {
+            return null
+        }
+        if (!scale.isFinite() || scale <= 0.0 || scale > 10.0) return null
+        if (widthCss < 1.0 || heightCss < 1.0) return null
+
+        val rawLeft = Math.round(xCss * scale).toInt()
+        val rawTop = Math.round(yCss * scale).toInt()
+        val rawRight = Math.round((xCss + widthCss) * scale).toInt()
+        val rawBottom = Math.round((yCss + heightCss) * scale).toInt()
+
+        val clampedLeft = rawLeft.coerceIn(0, containerWidth)
+        val clampedTop = rawTop.coerceIn(0, containerHeight)
+        val clampedRight = rawRight.coerceIn(clampedLeft, containerWidth)
+        val clampedBottom = rawBottom.coerceIn(clampedTop, containerHeight)
+
+        val width = clampedRight - clampedLeft
+        val height = clampedBottom - clampedTop
+        if (width <= 0 || height <= 0) return null
+
+        return PixelBounds(
+            left = clampedLeft,
+            top = clampedTop,
+            width = width,
+            height = height,
+        )
+    }
 }
+

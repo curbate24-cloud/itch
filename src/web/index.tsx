@@ -174,9 +174,11 @@ async function start() {
     );
   }
 
-  // Disable in-app browser preference by default because <webview> is
-  // Electron-only and replaced by DisabledBrowser in this build.
-  store.dispatch(actions.updatePreferences({ disableBrowser: true }));
+  // Enable in-app browser on native Android (backed by EmbeddedBrowserController).
+  // Keep disabled in non-Android browser builds where cross-origin iframes are blocked.
+  store.dispatch(
+    actions.updatePreferences({ disableBrowser: !isAndroidNative() })
+  );
 
   render(App);
   await hideNativeSplash();

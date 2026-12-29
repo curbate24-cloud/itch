@@ -95,6 +95,30 @@ export interface InAppBrowserResult {
   openInstallHint: boolean;
 }
 
+export interface EmbeddedBrowserBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale?: number;
+}
+
+export interface EmbeddedBrowserShowOptions extends EmbeddedBrowserBounds {
+  url?: string;
+}
+
+export interface EmbeddedBrowserState {
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  error: string | null;
+  gameId: number | null;
+  gameUrl: string | null;
+  visible: boolean;
+}
+
 export type SafSelectionStatus =
   | "selected"
   | "cancelled"
@@ -449,6 +473,21 @@ interface ItchNativeBridgePlugin {
     url: string;
   }): Promise<{ opened: boolean; url: string }>;
   openInAppBrowser(options?: OpenInAppBrowserOptions): Promise<InAppBrowserResult>;
+  embeddedBrowserShow(
+    options: EmbeddedBrowserShowOptions
+  ): Promise<{ visible: boolean }>;
+  embeddedBrowserUpdateBounds(
+    options: EmbeddedBrowserBounds
+  ): Promise<{ updated: boolean }>;
+  embeddedBrowserHide(): Promise<{ visible: boolean }>;
+  embeddedBrowserLoadUrl(options: {
+    url: string;
+  }): Promise<{ loaded: boolean }>;
+  embeddedBrowserGoBack(): Promise<{ handled: boolean }>;
+  embeddedBrowserGoForward(): Promise<{ handled: boolean }>;
+  embeddedBrowserReload(): Promise<{ reloaded: boolean }>;
+  embeddedBrowserStop(): Promise<{ stopped: boolean }>;
+  embeddedBrowserDestroy(): Promise<{ destroyed: boolean }>;
   readAppLog(): Promise<{ content: string }>;
   showOpenDialog(): Promise<SafSelectDirectoryResult>;
   selectDirectory(): Promise<SafSelectDirectoryResult>;
@@ -521,6 +560,10 @@ interface ItchNativeBridgePlugin {
   addListener(
     eventName: "downloadProgress",
     listenerFunc: (snapshot: AndroidDownloadSnapshot) => void
+  ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: "embeddedBrowserState",
+    listenerFunc: (state: EmbeddedBrowserState) => void
   ): Promise<PluginListenerHandle>;
   getPathForFile(): Promise<never>;
   getGPUFeatureStatus(): Promise<never>;
@@ -1256,6 +1299,91 @@ export const androidBridge = {
       openInstallHint: Boolean(raw?.openInstallHint),
     };
   },
+
+  embeddedBrowserShow: (options: EmbeddedBrowserShowOptions) =>
+    callNative("browser.embedded.show", () =>
+      nativePlugin.embeddedBrowserShow({
+        url: options.url,
+        x: options.x,
+        y: options.y,
+        width: options.width,
+        height: options.height,
+        scale: options.scale,
+      })
+    ),
+
+  embeddedBrowserUpdateBounds: (options: EmbeddedBrowserBounds) =>
+    callNative("browser.embedded.bounds", () =>
+      nativePlugin.embeddedBrowserUpdateBounds({
+        x: options.x,
+        y: options.y,
+        width: options.width,
+        height: options.height,
+        scale: options.scale,
+      })
+    ),
+
+  embeddedBrowserHide: () =>
+    callNative("browser.embedded.hide", () =>
+      nativePlugin.embeddedBrowserHide()
+    ),
+
+  embeddedBrowserLoadUrl: (url: string) =>
+    callNative("browser.embedded.loadUrl", () =>
+      nativePlugin.embeddedBrowserLoadUrl({ url })
+    ),
+
+  embeddedBrowserGoBack: () =>
+    callNative("browser.embedded.goBack", () =>
+      nativePlugin.embeddedBrowserGoBack()
+    ),
+
+  embeddedBrowserGoForward: () =>
+    callNative("browser.embedded.goForward", () =>
+      nativePlugin.embeddedBrowserGoForward()
+    ),
+
+  embeddedBrowserReload: () =>
+    callNative("browser.embedded.reload", () =>
+      nativePlugin.embeddedBrowserReload()
+    ),
+
+  embeddedBrowserStop: () =>
+    callNative("browser.embedded.stop", () =>
+      nativePlugin.embeddedBrowserStop()
+    ),
+
+  embeddedBrowserDestroy: () =>
+    callNative("browser.embedded.destroy", () =>
+      nativePlugin.embeddedBrowserDestroy()
+    ),
+
+  addEmbeddedBrowserStateListener: (
+    listener: (state: EmbeddedBrowserState) => void
+  ): Promise<PluginListenerHandle> =>
+    nativePlugin.addListener("embeddedBrowserState", (raw) => {
+      const obj =
+        raw && typeof raw === "object"
+          ? (raw as unknown as Record<string, unknown>)
+          : {};
+      const gameId =
+        typeof obj.gameId === "number" &&
+        Number.isInteger(obj.gameId) &&
+        obj.gameId > 0
+          ? obj.gameId
+          : null;
+      listener({
+        url: typeof obj.url === "string" ? obj.url : "",
+        title: typeof obj.title === "string" ? obj.title : "",
+        loading: Boolean(obj.loading),
+        canGoBack: Boolean(obj.canGoBack),
+        canGoForward: Boolean(obj.canGoForward),
+        error: typeof obj.error === "string" ? obj.error : null,
+        gameId,
+        gameUrl: typeof obj.gameUrl === "string" ? obj.gameUrl : null,
+        visible: Boolean(obj.visible),
+      });
+    }),
 
   readAppLog: async (): Promise<string> => {
     const res = await callNative("files.readAppLog", () =>

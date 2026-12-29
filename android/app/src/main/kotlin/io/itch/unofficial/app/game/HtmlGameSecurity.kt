@@ -138,7 +138,13 @@ object HtmlGameSecurity {
 
     fun buildEntryUrl(entryPath: String): String {
         val normalized = entryPath.trim().trimStart('/')
-        return "$VIRTUAL_ORIGIN/$normalized"
+        val encodedPath = normalized
+            .split('/')
+            .filter { it.isNotEmpty() }
+            .joinToString("/") { segment ->
+                java.net.URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+            }
+        return "$VIRTUAL_ORIGIN/$encodedPath"
     }
 
     /**

@@ -20,6 +20,7 @@ import Button from "renderer/basics/Button";
 import Cover from "renderer/basics/Cover";
 import ErrorState from "renderer/basics/ErrorState";
 import Icon from "renderer/basics/Icon";
+import PlaylistAddIcon from "renderer/basics/icons/PlaylistAddIcon";
 import LoadingCircle from "renderer/basics/LoadingCircle";
 import { dispatchTabPageUpdate } from "renderer/helpers/tab-utils";
 import { useAppDispatch, useAppSelector } from "renderer/hooks/redux";
@@ -53,7 +54,6 @@ import {
   subscribeAutoExportJobs,
   type AutoSafExportJob,
 } from "web/auto-saf-export";
-import { openItchInAppBrowser } from "web/in-app-browser";
 import { isAndroidNative } from "web/native-bridge";
 import { sanitizeUserErrorMessage } from "web/reactors/downloads";
 import {
@@ -412,21 +412,16 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
     }
   }, [activeSafFolder, game, installSubdir, installedCave?.id]);
 
-  const handleOpenInAppBrowser = useCallback(async () => {
+  const handleOpenInAppBrowser = useCallback(() => {
     if (!game?.url) return;
-    try {
-      await openItchInAppBrowser(game.url);
-    } catch (err: any) {
-      dispatch(
-        actions.statusMessage({
-          message: sanitizeUserErrorMessage(
-            err,
-            "Could not open store page in the in-app browser."
-          ),
-        })
-      );
-    }
-  }, [dispatch, game?.url]);
+    dispatch(
+      actions.navigate({
+        wind: "root",
+        url: game.url,
+        resource: `games/${game.id}`,
+      })
+    );
+  }, [dispatch, game?.id, game?.url]);
 
   const handlePlayHtmlGame = useCallback(async () => {
     if (!game || !installSubdir || !htmlEntryPoint || launching) return;
@@ -617,7 +612,7 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                 primary={!canPlayHtml}
                 icon="download"
                 disabled={isDuplicateQueued || allUploads.length === 0}
-                onClick={() => setInstallDialogOpen(true)}
+                onClick={() => dispatch(actions.queueGameInstall({ game }))}
               >
                 {activeDownload
                   ? "Download in progress…"
@@ -636,6 +631,26 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
                 </Button>
               ) : null}
 
+              <Button
+                iconComponent={<PlaylistAddIcon />}
+                onClick={() =>
+                  dispatch(
+                    actions.openGameCollectionsDialog({ gameId: game.id })
+                  )
+                }
+              >
+                Add to Collection
+              </Button>
+
+              {installedCave ? (
+                <Button
+                  icon="cog"
+                  onClick={() => dispatch(actions.manageGame({ game }))}
+                >
+                  Manage
+                </Button>
+              ) : null}
+
               {installedCave ? (
                 <Button
                   icon="delete"
@@ -649,7 +664,7 @@ const AndroidGameView = ({ gameId }: { gameId: number }) => {
               {isAndroidNative() && game.url ? (
                 <Button
                   icon="earth"
-                  onClick={() => void handleOpenInAppBrowser()}
+                  onClick={handleOpenInAppBrowser}
                 >
                   View in app
                 </Button>

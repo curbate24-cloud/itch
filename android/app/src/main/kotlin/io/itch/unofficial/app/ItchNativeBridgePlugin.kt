@@ -13,6 +13,7 @@ import com.getcapacitor.PluginCall
 import com.getcapacitor.PluginMethod
 import com.getcapacitor.annotation.ActivityCallback
 import com.getcapacitor.annotation.CapacitorPlugin
+import io.itch.unofficial.app.browser.EmbeddedBrowserController
 import io.itch.unofficial.app.browser.ItchBrowserActivity
 import io.itch.unofficial.app.browser.ItchBrowserSecurity
 import io.itch.unofficial.app.downloads.AndroidDownloadManager
@@ -142,6 +143,7 @@ class ItchNativeBridgePlugin : Plugin() {
     private lateinit var downloadManager: AndroidDownloadManager
     private val safOperationRegistry = SafOperationRegistry()
     private val directoryPickerActive = AtomicBoolean(false)
+    private var embeddedBrowser: EmbeddedBrowserController? = null
 
     override fun load() {
         super.load()
@@ -311,8 +313,29 @@ class ItchNativeBridgePlugin : Plugin() {
         notifyListeners("oauthStateChanged", serializeOAuthStatus(snapshot))
     }
 
+    override fun handleOnPause() {
+        super.handleOnPause()
+        activity?.runOnUiThread {
+            embeddedBrowser?.onPause()
+        }
+    }
+
+    override fun handleOnResume() {
+        super.handleOnResume()
+        activity?.runOnUiThread {
+            embeddedBrowser?.onResume()
+        }
+    }
+
     override fun handleOnDestroy() {
         destroyed = true
+        val browserToDestroy = embeddedBrowser
+        embeddedBrowser = null
+        if (browserToDestroy != null) {
+            activity?.runOnUiThread {
+                browserToDestroy.destroy()
+            }
+        }
         downloadListener?.let { listener ->
             if (::sessionHost.isInitialized) {
                 sessionHost.removeDownloadListener(listener)
@@ -651,6 +674,203 @@ class ItchNativeBridgePlugin : Plugin() {
                     ex.message ?: "Android denied launching external URL."
                 )
             }
+        }
+    }
+
+    private fun getOrCreateEmbeddedBrowser(): EmbeddedBrowserController? {
+        val currentActivity = activity ?: return null
+        if (currentActivity.isFinishing || currentActivity.isDestroyed) return null
+        val existing = embeddedBrowser
+        if (existing != null) return existing
+        val created = EmbeddedBrowserController(currentActivity) { snapshot ->
+            if (destroyed) return@EmbeddedBrowserController
+            val payload = JSObject().apply {
+                put("url", snapshot.url)
+                put("title", snapshot.title)
+                put("loading", snapshot.loading)
+                put("canGoBack", snapshot.canGoBack)
+                put("canGoForward", snapshot.canGoForward)
+                put("error", snapshot.error ?: org.json.JSONObject.NULL)
+                put("gameId", snapshot.gameId ?: org.json.JSONObject.NULL)
+                put("gameUrl", snapshot.gameUrl ?: org.json.JSONObject.NULL)
+                put("visible", snapshot.visible)
+            }
+            notifyListeners("embeddedBrowserState", payload)
+        }
+        embeddedBrowser = created
+        return created
+    }
+
+    @PluginMethod
+    fun embeddedBrowserShow(call: PluginCall) {
+        val rawUrl = call.getString("url")?.trim()
+        val x = call.getDouble("x") ?: 0.0
+        val y = call.getDouble("y") ?: 0.0
+        val width = call.getDouble("width") ?: 0.0
+        val height = call.getDouble("height") ?: 0.0
+        val scale = call.getDouble("scale") ?: 0.0
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            rejectTyped(
+                call,
+                CODE_NO_HANDLER,
+                "browser.embedded",
+                "No active Android activity available for embedded browser."
+            )
+            return
+        }
+        if (!rawUrl.isNullOrBlank() && ItchBrowserSecurity.validateInitialUrl(rawUrl) == null) {
+            rejectTyped(
+                call,
+                CODE_INVALID_URL,
+                "browser.embedded",
+                "Only https:// itch.io URLs may open in the embedded browser."
+            )
+            return
+        }
+        currentActivity.runOnUiThread {
+            if (destroyed || currentActivity.isFinishing || currentActivity.isDestroyed) {
+                rejectTyped(call, CODE_NO_HANDLER, "browser.embedded", "Activity is unavailable.")
+                return@runOnUiThread
+            }
+            try {
+                val controller = getOrCreateEmbeddedBrowser()
+                if (controller == null) {
+                    rejectTyped(call, CODE_NO_HANDLER, "browser.embedded", "Activity is unavailable.")
+                    return@runOnUiThread
+                }
+                controller.show(rawUrl, x, y, width, height, scale)
+                call.resolve(JSObject().put("visible", true))
+            } catch (ex: IllegalArgumentException) {
+                rejectTyped(call, CODE_INVALID_URL, "browser.embedded", ex.message ?: "Invalid URL.")
+            } catch (ex: Exception) {
+                rejectTyped(call, CODE_NO_HANDLER, "browser.embedded", ex.message ?: "Failed to show embedded browser.")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun embeddedBrowserUpdateBounds(call: PluginCall) {
+        val x = call.getDouble("x") ?: 0.0
+        val y = call.getDouble("y") ?: 0.0
+        val width = call.getDouble("width") ?: 0.0
+        val height = call.getDouble("height") ?: 0.0
+        val scale = call.getDouble("scale") ?: 0.0
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            call.resolve(JSObject().put("updated", false))
+            return
+        }
+        currentActivity.runOnUiThread {
+            embeddedBrowser?.updateBounds(x, y, width, height, scale)
+            call.resolve(JSObject().put("updated", true))
+        }
+    }
+
+    @PluginMethod
+    fun embeddedBrowserHide(call: PluginCall) {
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            call.resolve(JSObject().put("visible", false))
+            return
+        }
+        currentActivity.runOnUiThread {
+            embeddedBrowser?.hide()
+            call.resolve(JSObject().put("visible", false))
+        }
+    }
+
+    @PluginMethod
+    fun embeddedBrowserLoadUrl(call: PluginCall) {
+        val rawUrl = call.getString("url")?.trim()
+        if (ItchBrowserSecurity.validateInitialUrl(rawUrl) == null) {
+            rejectTyped(
+                call,
+                CODE_INVALID_URL,
+                "browser.embedded",
+                "Only https:// itch.io URLs may load in the embedded browser."
+            )
+            return
+        }
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            rejectTyped(call, CODE_NO_HANDLER, "browser.embedded", "Activity is unavailable.")
+            return
+        }
+        currentActivity.runOnUiThread {
+            val loaded = getOrCreateEmbeddedBrowser()?.loadUrl(rawUrl) == true
+            if (loaded) {
+                call.resolve(JSObject().put("loaded", true))
+            } else {
+                rejectTyped(call, CODE_INVALID_URL, "browser.embedded", "Invalid itch.io URL.")
+            }
+        }
+    }
+
+    @PluginMethod
+    fun embeddedBrowserGoBack(call: PluginCall) {
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            call.resolve(JSObject().put("handled", false))
+            return
+        }
+        currentActivity.runOnUiThread {
+            val handled = embeddedBrowser?.goBack() == true
+            call.resolve(JSObject().put("handled", handled))
+        }
+    }
+
+    @PluginMethod
+    fun embeddedBrowserGoForward(call: PluginCall) {
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            call.resolve(JSObject().put("handled", false))
+            return
+        }
+        currentActivity.runOnUiThread {
+            val handled = embeddedBrowser?.goForward() == true
+            call.resolve(JSObject().put("handled", handled))
+        }
+    }
+
+    @PluginMethod
+    fun embeddedBrowserReload(call: PluginCall) {
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            call.resolve(JSObject().put("reloaded", false))
+            return
+        }
+        currentActivity.runOnUiThread {
+            embeddedBrowser?.reload()
+            call.resolve(JSObject().put("reloaded", true))
+        }
+    }
+
+    @PluginMethod
+    fun embeddedBrowserStop(call: PluginCall) {
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            call.resolve(JSObject().put("stopped", false))
+            return
+        }
+        currentActivity.runOnUiThread {
+            embeddedBrowser?.stop()
+            call.resolve(JSObject().put("stopped", true))
+        }
+    }
+
+    @PluginMethod
+    fun embeddedBrowserDestroy(call: PluginCall) {
+        val currentActivity = activity
+        val existing = embeddedBrowser
+        embeddedBrowser = null
+        if (currentActivity == null || existing == null) {
+            call.resolve(JSObject().put("destroyed", true))
+            return
+        }
+        currentActivity.runOnUiThread {
+            existing.destroy()
+            call.resolve(JSObject().put("destroyed", true))
         }
     }
 

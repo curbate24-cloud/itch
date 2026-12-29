@@ -32,6 +32,7 @@ import {
   registerAndroidDownloadReactors,
   resetDownloadsOnLogout,
 } from "./downloads";
+import { registerAndroidDialogAndLaunchReactors } from "./dialogs";
 
 /**
  * Classification of upstream `src/main/reactors/*` for the Android/Capacitor port:
@@ -640,6 +641,7 @@ export function registerWebReactors(watcher: Watcher) {
   registerAndroidNavigationMenuReactors(watcher);
   registerAndroidLocationReactors(watcher);
   registerAuthReactors(watcher);
+  registerAndroidDialogAndLaunchReactors(watcher);
   registerAndroidDownloadReactors(watcher);
   registerUnsupportedNativeReactors(watcher);
   watcher.validate();

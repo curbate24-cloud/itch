@@ -12,14 +12,14 @@ import { useTab } from "renderer/hooks/useTab";
 import Page from "renderer/pages/common/Page";
 import { MeatProps } from "renderer/scenes/HubScene/Meats/types";
 
+import { isHtmlUpload } from "web/html-game";
+
 /**
  * Android override for `src/renderer/pages/CavePage.tsx`.
  *
- * On desktop, opening `itch://caves/:id` immediately dispatches `queueLaunch`
- * to execute a desktop binary. On Android, desktop binaries cannot execute, so
- * opening a cave navigates straight to the Library/Management game view
- * (`itch://games/:id`) where the user can inspect status, files, reinstall,
- * update, or export via SAF.
+ * Launches HTML5 caves immediately via `actions.queueLaunch({ cave })` (matching
+ * desktop's CavePage behavior). Non-HTML5 desktop binaries navigate to the game
+ * page where the user can inspect status, files, update, export, or uninstall.
  */
 const AndroidCaveRedirect = ({ caveId }: { caveId: string }) => {
   const tab = useTab();
@@ -31,6 +31,9 @@ const AndroidCaveRedirect = ({ caveId }: { caveId: string }) => {
     {
       onResult: ({ cave }) => {
         if (cave?.game?.id) {
+          if (isHtmlUpload(cave.upload)) {
+            dispatch(actions.queueLaunch({ cave }));
+          }
           dispatchTabEvolve(
             { tab, dispatch },
             {

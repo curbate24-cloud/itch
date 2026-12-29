@@ -105,4 +105,60 @@ class ItchBrowserSecurityTest {
         assertEquals("garula.itch.io/the-freak-circus", ItchBrowserSecurity.formatDisplayUrl("https://garula.itch.io/the-freak-circus"))
         assertEquals("itch.io", ItchBrowserSecurity.formatDisplayUrl(null))
     }
+
+    @Test
+    fun extractGameIdFromMeta_acceptsStrictGamesDigitsOnly() {
+        assertEquals(123456L, ItchBrowserSecurity.extractGameIdFromMeta("\"games/123456\""))
+        assertEquals(42L, ItchBrowserSecurity.extractGameIdFromMeta("games/42"))
+
+        assertNull(ItchBrowserSecurity.extractGameIdFromMeta(null))
+        assertNull(ItchBrowserSecurity.extractGameIdFromMeta(""))
+        assertNull(ItchBrowserSecurity.extractGameIdFromMeta("\"null\""))
+        assertNull(ItchBrowserSecurity.extractGameIdFromMeta("\"games/0\""))
+        assertNull(ItchBrowserSecurity.extractGameIdFromMeta("\"games/123/extra\""))
+        assertNull(ItchBrowserSecurity.extractGameIdFromMeta("\"users/99\""))
+        assertNull(ItchBrowserSecurity.extractGameIdFromMeta("\"javascript:alert(1)\""))
+        assertNull(ItchBrowserSecurity.extractGameIdFromMeta("\"games/12\n3\""))
+    }
+
+    @Test
+    fun sanitizeViewportBounds_scalesAndClampsInsideContainer() {
+        val valid = ItchBrowserSecurity.sanitizeViewportBounds(
+            xCss = 10.0,
+            yCss = 50.0,
+            widthCss = 360.0,
+            heightCss = 600.0,
+            scale = 2.0,
+            containerWidth = 1080,
+            containerHeight = 2000,
+        )
+        assertNotNull(valid)
+        assertEquals(20, valid!!.left)
+        assertEquals(100, valid.top)
+        assertEquals(720, valid.width)
+        assertEquals(1200, valid.height)
+
+        val clamped = ItchBrowserSecurity.sanitizeViewportBounds(
+            xCss = -10.0,
+            yCss = 0.0,
+            widthCss = 9999.0,
+            heightCss = 9999.0,
+            scale = 1.0,
+            containerWidth = 400,
+            containerHeight = 800,
+        )
+        assertNotNull(clamped)
+        assertEquals(0, clamped!!.left)
+        assertEquals(0, clamped.top)
+        assertEquals(400, clamped.width)
+        assertEquals(800, clamped.height)
+
+        assertNull(
+            ItchBrowserSecurity.sanitizeViewportBounds(0.0, 0.0, 0.0, 100.0, 2.0, 1000, 1000)
+        )
+        assertNull(
+            ItchBrowserSecurity.sanitizeViewportBounds(0.0, 0.0, 100.0, 100.0, Double.NaN, 1000, 1000)
+        )
+    }
 }
+

@@ -20,6 +20,7 @@ import groupIdBy from "common/helpers/group-id-by";
 import indexById from "common/helpers/index-by-id";
 import type { Store } from "common/types";
 import { Watcher } from "common/util/watcher";
+import modals from "../modals";
 import { ButlerUnavailableError } from "../errors";
 import {
   androidBridge,
@@ -872,25 +873,87 @@ export function registerAndroidDownloadReactors(
   });
 
   watcher.on(actions.queueGame, async (store, action) => {
-    await queueAndroidGameInstall(
-      store,
-      {
-        game: action.payload.game,
-        caveId: action.payload.caveId,
-        uploadId: action.payload.uploadId,
-      },
-      deps
-    );
+    const { game, caveId, uploadId } = action.payload;
+    if (!deps.isNativeAndroid()) {
+      const err = new ButlerUnavailableError("queueGame");
+      store.dispatch(actions.statusMessage({ message: err.message }));
+      return;
+    }
+
+    const rs = store.getState();
+    const profileId = rs.profile.profile?.id;
+    const targetCaveId =
+      caveId ??
+      (() => {
+        const ids = rs.commons.caveIdsByGameId[String(game.id)] ?? [];
+        return ids.length === 1 ? ids[0] : undefined;
+      })();
+
+    // Match official desktop src/main/reactors/tasks/queue-game.ts:
+    // If a cave is already installed, launch it instead of re-downloading.
+    if (targetCaveId) {
+      try {
+        const res = await deps.butlerdCall<{ cave?: Cave }>("Fetch.Cave", {
+          caveId: targetCaveId,
+          profileId,
+        });
+        if (res?.cave) {
+          store.dispatch(actions.queueLaunch({ cave: res.cave }));
+          return;
+        }
+      } catch (err) {
+        store.dispatch(
+          actions.statusMessage({
+            message: sanitizeUserErrorMessage(
+              err,
+              "Could not load installed game to launch."
+            ),
+          })
+        );
+        return;
+      }
+    }
+
+    const knownCaveIds = rs.commons.caveIdsByGameId[String(game.id)] ?? [];
+    if (knownCaveIds.length > 1) {
+      store.dispatch(actions.manageGame({ game }));
+      return;
+    }
+
+    store.dispatch(actions.queueGameInstall({ game, uploadId }));
   });
 
   watcher.on(actions.queueGameInstall, async (store, action) => {
-    await queueAndroidGameInstall(
-      store,
-      {
-        game: action.payload.game,
-        uploadId: action.payload.uploadId,
-      },
-      deps
+    const { game, uploadId } = action.payload;
+    if (!deps.isNativeAndroid()) {
+      const err = new ButlerUnavailableError("Install.Queue");
+      store.dispatch(actions.statusMessage({ message: err.message }));
+      return;
+    }
+
+    const existing = store.getState().winds.root?.modals ?? [];
+    if (
+      existing.some(
+        (m) =>
+          m.widget === modals.planInstall.key &&
+          (m.widgetParams as any)?.game?.id === game.id
+      )
+    ) {
+      return;
+    }
+
+    store.dispatch(
+      actions.openModal(
+        modals.planInstall.make({
+          wind: "root",
+          title: game.title,
+          message: "",
+          widgetParams: {
+            game,
+            uploadId,
+          },
+        })
+      )
     );
   });
 

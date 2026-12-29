@@ -18,6 +18,9 @@ import {
   type DownloadExportDirectoryToSafOptions,
   type DownloadExportToSafOptions,
   type DownloadPhase,
+  type EmbeddedBrowserBounds,
+  type EmbeddedBrowserShowOptions,
+  type EmbeddedBrowserState,
   type InAppBrowserResult,
   type LaunchHtmlGameOptions,
   type LaunchHtmlGameResult,
@@ -64,6 +67,9 @@ export type {
   DownloadExportDirectoryToSafOptions,
   DownloadExportToSafOptions,
   DownloadPhase,
+  EmbeddedBrowserBounds,
+  EmbeddedBrowserShowOptions,
+  EmbeddedBrowserState,
   InAppBrowserResult,
   LaunchHtmlGameOptions,
   LaunchHtmlGameResult,
@@ -621,3 +627,67 @@ export const inAppBrowser = {
     );
   },
 };
+
+export const embeddedBrowser = {
+  show: async (options: EmbeddedBrowserShowOptions) => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserShow(options);
+    }
+    return { visible: false };
+  },
+  updateBounds: async (options: EmbeddedBrowserBounds) => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserUpdateBounds(options);
+    }
+    return { updated: false };
+  },
+  hide: async () => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserHide();
+    }
+    return { visible: false };
+  },
+  loadUrl: async (url: string) => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserLoadUrl(url);
+    }
+    return { loaded: false };
+  },
+  goBack: async () => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserGoBack();
+    }
+    return { handled: false };
+  },
+  goForward: async () => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserGoForward();
+    }
+    return { handled: false };
+  },
+  reload: async () => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserReload();
+    }
+    return { reloaded: false };
+  },
+  stop: async () => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserStop();
+    }
+    return { stopped: false };
+  },
+  destroy: async () => {
+    if (isAndroidNative()) {
+      return androidBridge.embeddedBrowserDestroy();
+    }
+    return { destroyed: false };
+  },
+  addStateListener: (listener: (state: EmbeddedBrowserState) => void) => {
+    if (isAndroidNative()) {
+      return androidBridge.addEmbeddedBrowserStateListener(listener);
+    }
+    return Promise.resolve({ remove: async () => {} });
+  },
+};
+

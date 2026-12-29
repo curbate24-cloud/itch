@@ -116,4 +116,23 @@ class HtmlGameSecurityTest {
                 is HtmlGameSecurity.NavigationDecision.Block
         )
     }
+
+    @Test
+    fun buildEntryUrl_encodesSpacesAndPlusSafelyForRoundTrip() {
+        val gameDir = tempFolder.newFolder("html-spaces")
+        val subDir = File(gameDir, "My Game + v1").apply { mkdirs() }
+        val entry = File(subDir, "Start Game.html").apply { writeText("<html>ok</html>") }
+
+        val url = HtmlGameSecurity.buildEntryUrl("My Game + v1/Start Game.html")
+        assertEquals(
+            "https://game.itch-local/My%20Game%20%2B%20v1/Start%20Game.html",
+            url
+        )
+
+        val resolved = HtmlGameSecurity.resolveRequestAsset(gameDir, url)
+        assertNotNull(resolved)
+        assertEquals(entry.canonicalFile, resolved?.file?.canonicalFile)
+        assertEquals("text/html", resolved?.mimeType)
+    }
 }
+
