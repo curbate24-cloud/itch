@@ -1144,6 +1144,7 @@ class SafFileOperations(
     data class EnsureDirectoryResult(
         val ok: Boolean,
         val directoryUri: Uri? = null,
+        val directoryDocument: DocumentFile? = null,
         val errorCode: String? = null,
         val errorMessage: String? = null,
     )
@@ -1158,15 +1159,49 @@ class SafFileOperations(
         val errorMessage: String? = null,
     )
 
+    data class ExportedFileItem(
+        val relativePath: String,
+        val sizeBytes: Long,
+        val mimeType: String?,
+    )
+
+    data class ListExportedFilesResult(
+        val ok: Boolean,
+        val files: List<ExportedFileItem> = emptyList(),
+        val totalSizeBytes: Long = 0L,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class ExportedAssetStreamResult(
+        val ok: Boolean,
+        val inputStream: java.io.InputStream? = null,
+        val mimeType: String? = null,
+        val sizeBytes: Long = -1L,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
+    data class DeleteDirectoryResult(
+        val ok: Boolean,
+        val deleted: Boolean = false,
+        val errorCode: String? = null,
+        val errorMessage: String? = null,
+    )
+
     /**
-     * Ensures nested subdirectories exist strictly inside the authorized SAF tree.
-     * Validates every path segment and refuses to replace a regular file with a folder.
+     * Walks a validated relative directory path segment-by-segment strictly inside
+     * the authorized SAF tree. Returns the actual [DocumentFile] instance (never
+     * relying on `DocumentFile.fromTreeUri(childUri)`, which ignores child IDs and
+     * returns the tree root on AndroidX).
      */
-    fun ensureSubdirectory(
+    private fun resolveSubdirectory(
         rawTreeUri: String?,
         relativeDirPath: String,
+        requireWrite: Boolean,
+        createMissing: Boolean,
     ): EnsureDirectoryResult {
-        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = true)
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = requireWrite)
         if (auth is AuthorizedTree.Denied) {
             return EnsureDirectoryResult(ok = false, errorCode = auth.errorCode, errorMessage = auth.errorMessage)
         }
@@ -1174,7 +1209,11 @@ class SafFileOperations(
 
         val cleaned = relativeDirPath.trim().trim('/')
         if (cleaned.isEmpty()) {
-            return EnsureDirectoryResult(ok = true, directoryUri = auth.uri)
+            return EnsureDirectoryResult(
+                ok = true,
+                directoryUri = auth.uri,
+                directoryDocument = auth.documentFile,
+            )
         }
         if (cleaned.contains('\\') || cleaned.contains(':')) {
             return EnsureDirectoryResult(
@@ -1212,6 +1251,13 @@ class SafFileOperations(
                     }
                     existing
                 } else {
+                    if (!createMissing) {
+                        return EnsureDirectoryResult(
+                            ok = false,
+                            errorCode = CODE_MISSING_DOCUMENT,
+                            errorMessage = "Export folder segment \"$validSeg\" was not found."
+                        )
+                    }
                     val created = currentDir.createDirectory(validSeg)
                         ?: return EnsureDirectoryResult(
                             ok = false,
@@ -1229,20 +1275,41 @@ class SafFileOperations(
                 }
                 currentDir = nextDir
             }
-            EnsureDirectoryResult(ok = true, directoryUri = currentDir.uri)
+            EnsureDirectoryResult(
+                ok = true,
+                directoryUri = currentDir.uri,
+                directoryDocument = currentDir,
+            )
         } catch (ex: SecurityException) {
-            EnsureDirectoryResult(ok = false, errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "SAF permission revoked creating folder.")
+            EnsureDirectoryResult(ok = false, errorCode = CODE_PERMISSION_DENIED, errorMessage = ex.message ?: "SAF permission revoked accessing folder.")
         } catch (ex: FileNotFoundException) {
             EnsureDirectoryResult(ok = false, errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "SAF parent directory missing.")
         } catch (ex: Exception) {
-            EnsureDirectoryResult(ok = false, errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed creating SAF folder structure.")
+            EnsureDirectoryResult(ok = false, errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed accessing SAF folder structure.")
         }
     }
 
     /**
-     * Prepares a destination file strictly inside [parentDirUri] (which must belong
-     * to [rawTreeUri]). Supports explicit duplicate handling for full-directory game
-     * exports and retries: `"skip"`, `"replace"`, or `"error"`.
+     * Ensures nested subdirectories exist strictly inside the authorized SAF tree.
+     * Validates every path segment and refuses to replace a regular file with a folder.
+     */
+    fun ensureSubdirectory(
+        rawTreeUri: String?,
+        relativeDirPath: String,
+    ): EnsureDirectoryResult {
+        return resolveSubdirectory(
+            rawTreeUri = rawTreeUri,
+            relativeDirPath = relativeDirPath,
+            requireWrite = true,
+            createMissing = true,
+        )
+    }
+
+    /**
+     * Prepares a destination file strictly inside [parentDocOverride] (or the resolved
+     * tree root when [parentDirUri] equals the authorized tree URI).
+     * Never calls `DocumentFile.fromTreeUri(childUri)` because AndroidX ignores child
+     * document IDs there and writes into the root directory instead.
      */
     fun prepareExportFileInDirectory(
         rawTreeUri: String?,
@@ -1251,6 +1318,7 @@ class SafFileOperations(
         mimeType: String,
         duplicatePolicy: String,
         expectedSizeBytes: Long,
+        parentDocOverride: DocumentFile? = null,
     ): ScopedFileResult {
         val validName = validateDisplayName(rawFileName)
             ?: return ScopedFileResult(
@@ -1273,12 +1341,26 @@ class SafFileOperations(
             )
         }
 
-        val parentDoc = DocumentFile.fromTreeUri(appContext, parentDirUri)
-            ?: return ScopedFileResult(
+        val parentDoc: DocumentFile = when {
+            parentDocOverride != null -> {
+                if (parentDocOverride.uri != auth.uri &&
+                    verifyChildDocumentInTree(auth.uri, parentDocOverride.uri.toString()) == null
+                ) {
+                    return ScopedFileResult(
+                        ok = false,
+                        errorCode = CODE_PERMISSION_DENIED,
+                        errorMessage = "Export subdirectory document does not belong to the authorized SAF tree."
+                    )
+                }
+                parentDocOverride
+            }
+            parentDirUri == auth.uri -> auth.documentFile
+            else -> return ScopedFileResult(
                 ok = false,
-                errorCode = CODE_MISSING_DOCUMENT,
-                errorMessage = "Could not open SAF export directory."
+                errorCode = CODE_PROVIDER_ERROR,
+                errorMessage = "Export subdirectory handle was missing; refusing to fall back to root folder."
             )
+        }
 
         return try {
             val existing = parentDoc.findFile(validName)
@@ -1361,6 +1443,328 @@ class SafFileOperations(
             ScopedFileResult(ok = false, errorCode = CODE_MISSING_DOCUMENT, errorMessage = ex.message ?: "SAF directory disappeared.")
         } catch (ex: Exception) {
             ScopedFileResult(ok = false, errorCode = CODE_PROVIDER_ERROR, errorMessage = ex.message ?: "Failed preparing SAF destination file.")
+        }
+    }
+
+    /**
+     * Lists files recursively inside a single exported game folder strictly under
+     * [rawTreeUri]. Refuses empty/root folder names and traversal segments.
+     */
+    fun listExportedFiles(
+        rawTreeUri: String?,
+        rawFolderName: String?,
+        maxFiles: Int = 5_000,
+        maxDepth: Int = 16,
+    ): ListExportedFilesResult {
+        val validFolder = validateDisplayName(rawFolderName)
+            ?: return ListExportedFilesResult(
+                ok = false,
+                errorCode = CODE_INVALID_NAME,
+                errorMessage = "Invalid exported game folder name."
+            )
+        val dirRes = resolveSubdirectory(
+            rawTreeUri = rawTreeUri,
+            relativeDirPath = validFolder,
+            requireWrite = false,
+            createMissing = false,
+        )
+        if (!dirRes.ok || dirRes.directoryDocument == null) {
+            return ListExportedFilesResult(
+                ok = false,
+                errorCode = dirRes.errorCode ?: CODE_MISSING_DOCUMENT,
+                errorMessage = dirRes.errorMessage ?: "Exported game folder was not found."
+            )
+        }
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = false)
+        if (auth is AuthorizedTree.Denied) {
+            return ListExportedFilesResult(
+                ok = false,
+                errorCode = auth.errorCode,
+                errorMessage = auth.errorMessage
+            )
+        }
+        auth as AuthorizedTree.Ready
+
+        val collected = ArrayList<ExportedFileItem>()
+        var totalSize = 0L
+
+        fun walk(dir: DocumentFile, prefix: String, depth: Int) {
+            if (depth > maxDepth || collected.size >= maxFiles) {
+                return
+            }
+            val children = try {
+                dir.listFiles()
+            } catch (_: Exception) {
+                return
+            }
+            for (child in children) {
+                if (collected.size >= maxFiles) break
+                val name = child.name ?: continue
+                if (validateDisplayName(name) == null) continue
+                if (verifyChildDocumentInTree(auth.uri, child.uri.toString()) == null) continue
+                val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                if (child.isDirectory) {
+                    walk(child, rel, depth + 1)
+                } else if (child.isFile) {
+                    val sz = try {
+                        child.length().coerceAtLeast(0L)
+                    } catch (_: Exception) {
+                        0L
+                    }
+                    totalSize += sz
+                    collected.add(
+                        ExportedFileItem(
+                            relativePath = rel,
+                            sizeBytes = sz,
+                            mimeType = child.type,
+                        )
+                    )
+                }
+            }
+        }
+
+        return try {
+            walk(dirRes.directoryDocument, "", 0)
+            ListExportedFilesResult(
+                ok = true,
+                files = collected,
+                totalSizeBytes = totalSize,
+            )
+        } catch (ex: SecurityException) {
+            ListExportedFilesResult(
+                ok = false,
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = ex.message ?: "SAF permission revoked reading exported game folder."
+            )
+        } catch (ex: Exception) {
+            ListExportedFilesResult(
+                ok = false,
+                errorCode = CODE_PROVIDER_ERROR,
+                errorMessage = ex.message ?: "Failed reading exported game folder."
+            )
+        }
+    }
+
+    /**
+     * Opens a read-only [java.io.InputStream] for a single asset strictly confined
+     * inside `(rawTreeUri, rawFolderName)`. Rejects traversal, backslashes, colons,
+     * absolute paths, and any document URI escaping the authorized SAF tree.
+     */
+    fun openExportedAssetStream(
+        rawTreeUri: String?,
+        rawFolderName: String?,
+        rawRelativeAssetPath: String?,
+    ): ExportedAssetStreamResult {
+        val validFolder = validateDisplayName(rawFolderName)
+            ?: return ExportedAssetStreamResult(
+                ok = false,
+                errorCode = CODE_INVALID_NAME,
+                errorMessage = "Invalid exported game folder name."
+            )
+        val rawPath = rawRelativeAssetPath?.trim()?.trimStart('/') ?: ""
+        if (rawPath.isEmpty() || rawPath.contains('\\') || rawPath.contains(':') || rawPath.contains('\u0000')) {
+            return ExportedAssetStreamResult(
+                ok = false,
+                errorCode = CODE_INVALID_NAME,
+                errorMessage = "Invalid asset path."
+            )
+        }
+        val segments = rawPath.split('/')
+        for (seg in segments) {
+            if (validateDisplayName(seg) == null) {
+                return ExportedAssetStreamResult(
+                    ok = false,
+                    errorCode = CODE_INVALID_NAME,
+                    errorMessage = "Invalid asset path segment."
+                )
+            }
+        }
+
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = false)
+        if (auth is AuthorizedTree.Denied) {
+            return ExportedAssetStreamResult(
+                ok = false,
+                errorCode = auth.errorCode,
+                errorMessage = auth.errorMessage
+            )
+        }
+        auth as AuthorizedTree.Ready
+
+        val folderRes = resolveSubdirectory(
+            rawTreeUri = rawTreeUri,
+            relativeDirPath = validFolder,
+            requireWrite = false,
+            createMissing = false,
+        )
+        if (!folderRes.ok || folderRes.directoryDocument == null) {
+            return ExportedAssetStreamResult(
+                ok = false,
+                errorCode = folderRes.errorCode ?: CODE_MISSING_DOCUMENT,
+                errorMessage = folderRes.errorMessage ?: "Exported game folder not found."
+            )
+        }
+
+        return try {
+            var current: DocumentFile = folderRes.directoryDocument
+            for (i in segments.indices) {
+                val seg = segments[i]
+                val next = current.findFile(seg)
+                    ?: return ExportedAssetStreamResult(
+                        ok = false,
+                        errorCode = CODE_MISSING_DOCUMENT,
+                        errorMessage = "Asset not found in exported folder."
+                    )
+                if (verifyChildDocumentInTree(auth.uri, next.uri.toString()) == null) {
+                    return ExportedAssetStreamResult(
+                        ok = false,
+                        errorCode = CODE_PERMISSION_DENIED,
+                        errorMessage = "Asset URI escaped the authorized SAF tree."
+                    )
+                }
+                val isLast = i == segments.lastIndex
+                if (isLast) {
+                    if (!next.isFile) {
+                        return ExportedAssetStreamResult(
+                            ok = false,
+                            errorCode = CODE_MISSING_DOCUMENT,
+                            errorMessage = "Asset path is not a file."
+                        )
+                    }
+                    val stream = appContext.contentResolver.openInputStream(next.uri)
+                        ?: return ExportedAssetStreamResult(
+                            ok = false,
+                            errorCode = CODE_IO_ERROR,
+                            errorMessage = "Could not open stream for exported asset."
+                        )
+                    val sz = try {
+                        next.length()
+                    } catch (_: Exception) {
+                        -1L
+                    }
+                    return ExportedAssetStreamResult(
+                        ok = true,
+                        inputStream = stream,
+                        mimeType = next.type,
+                        sizeBytes = sz,
+                    )
+                } else {
+                    if (!next.isDirectory) {
+                        return ExportedAssetStreamResult(
+                            ok = false,
+                            errorCode = CODE_MISSING_DOCUMENT,
+                            errorMessage = "Parent asset path is not a directory."
+                        )
+                    }
+                    current = next
+                }
+            }
+            ExportedAssetStreamResult(
+                ok = false,
+                errorCode = CODE_MISSING_DOCUMENT,
+                errorMessage = "Asset not found."
+            )
+        } catch (ex: SecurityException) {
+            ExportedAssetStreamResult(
+                ok = false,
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = ex.message ?: "SAF permission revoked opening asset."
+            )
+        } catch (ex: FileNotFoundException) {
+            ExportedAssetStreamResult(
+                ok = false,
+                errorCode = CODE_MISSING_DOCUMENT,
+                errorMessage = ex.message ?: "Exported asset missing."
+            )
+        } catch (ex: Exception) {
+            ExportedAssetStreamResult(
+                ok = false,
+                errorCode = CODE_PROVIDER_ERROR,
+                errorMessage = ex.message ?: "Failed opening exported asset."
+            )
+        }
+    }
+
+    /**
+     * Deletes ONLY the single named exported game subdirectory strictly inside
+     * [rawTreeUri]. Never deletes the tree root, sibling folders, or unrelated files.
+     */
+    fun deleteExportedDirectory(
+        rawTreeUri: String?,
+        rawFolderName: String?,
+    ): DeleteDirectoryResult {
+        val validFolder = validateDisplayName(rawFolderName)
+            ?: return DeleteDirectoryResult(
+                ok = false,
+                errorCode = CODE_INVALID_NAME,
+                errorMessage = "Refusing to delete invalid or root folder name."
+            )
+
+        val auth = authorizeTree(rawTreeUri, requireRead = true, requireWrite = true)
+        if (auth is AuthorizedTree.Denied) {
+            return DeleteDirectoryResult(
+                ok = false,
+                errorCode = auth.errorCode,
+                errorMessage = auth.errorMessage
+            )
+        }
+        auth as AuthorizedTree.Ready
+
+        val targetRes = resolveSubdirectory(
+            rawTreeUri = rawTreeUri,
+            relativeDirPath = validFolder,
+            requireWrite = true,
+            createMissing = false,
+        )
+        if (!targetRes.ok || targetRes.directoryDocument == null) {
+            if (targetRes.errorCode == CODE_MISSING_DOCUMENT) {
+                return DeleteDirectoryResult(ok = true, deleted = false)
+            }
+            return DeleteDirectoryResult(
+                ok = false,
+                errorCode = targetRes.errorCode ?: CODE_PROVIDER_ERROR,
+                errorMessage = targetRes.errorMessage ?: "Could not locate exported folder."
+            )
+        }
+        val targetDoc = targetRes.directoryDocument
+        if (targetDoc.uri == auth.uri || verifyChildDocumentInTree(auth.uri, targetDoc.uri.toString()) == null) {
+            return DeleteDirectoryResult(
+                ok = false,
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = "Refusing to delete SAF root or out-of-tree directory."
+            )
+        }
+        if (!targetDoc.isDirectory) {
+            return DeleteDirectoryResult(
+                ok = false,
+                errorCode = CODE_INVALID_NAME,
+                errorMessage = "Target is not a directory."
+            )
+        }
+
+        return try {
+            val deleted = targetDoc.delete()
+            if (!deleted) {
+                return DeleteDirectoryResult(
+                    ok = false,
+                    deleted = false,
+                    errorCode = CODE_IO_ERROR,
+                    errorMessage = "Document provider refused to delete the exported folder."
+                )
+            }
+            Log.i(TAG, "deleteExportedDirectory ok (authority=${auth.uri.authority})")
+            DeleteDirectoryResult(ok = true, deleted = true)
+        } catch (ex: SecurityException) {
+            DeleteDirectoryResult(
+                ok = false,
+                errorCode = CODE_PERMISSION_DENIED,
+                errorMessage = ex.message ?: "SAF permission revoked deleting exported folder."
+            )
+        } catch (ex: Exception) {
+            DeleteDirectoryResult(
+                ok = false,
+                errorCode = CODE_PROVIDER_ERROR,
+                errorMessage = ex.message ?: "Failed deleting exported folder."
+            )
         }
     }
 

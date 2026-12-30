@@ -10,7 +10,11 @@ import type {
 import type { Store } from "common/types";
 import { Watcher } from "common/util/watcher";
 import modals from "../modals";
-import { getRelativeInstallSubdir } from "../auto-saf-export";
+import {
+  getAutoExportJobForGame,
+  getRelativeInstallSubdir,
+  type AutoSafExportJob,
+} from "../auto-saf-export";
 import { isHtmlUpload, resolveHtmlEntryPoint } from "../html-game";
 import {
   androidBridge,
@@ -18,6 +22,7 @@ import {
   type AndroidListInstalledFilesResult,
   type AndroidStorageInfo,
   type LaunchHtmlGameOptions,
+  type SafExportedFilesResult,
 } from "../native-bridge";
 import { sanitizeUserErrorMessage } from "./downloads";
 
@@ -31,6 +36,11 @@ export interface DialogLaunchReactorDeps {
   listInstalledFiles: (
     relativeSubdir?: string
   ) => Promise<AndroidListInstalledFilesResult>;
+  listSafExportedFiles?: (
+    treeUri: string,
+    folderName: string
+  ) => Promise<SafExportedFilesResult>;
+  getAutoExportJob?: (gameId: number) => AutoSafExportJob | null;
   launchHtmlGame: (options: LaunchHtmlGameOptions) => Promise<unknown>;
 }
 
@@ -40,6 +50,9 @@ const defaultDeps: DialogLaunchReactorDeps = {
   getStorageInfo: () => androidBridge.getDownloadStorageInfo(),
   listInstalledFiles: (relativeSubdir) =>
     androidBridge.listInstalledAndroidFiles(relativeSubdir),
+  listSafExportedFiles: (treeUri, folderName) =>
+    androidBridge.safListExportedFiles(treeUri, folderName),
+  getAutoExportJob: (gameId) => getAutoExportJobForGame(gameId),
   launchHtmlGame: (options) => androidBridge.launchHtmlGame(options),
 };
 
@@ -67,14 +80,16 @@ function openErrorDialog(
 
 /**
  * Attempts to launch an installed Android cave if it is an HTML5 game.
- * Returns `{ launched: true }` on success, or an honest failure reason when
- * the cave is a non-HTML5 desktop binary or lacks a valid HTML entry point.
+ * Checks a completed exported SAF copy first (launching directly through
+ * `ContentResolver` streaming with zero re-download), and falls back cleanly
+ * to the verified app-private Butler installation if the export is absent,
+ * incomplete, invalid, or revoked.
  */
 export async function launchAndroidCave(
   store: Store,
   caveInput: Cave | { id: string; game?: Game },
   deps: DialogLaunchReactorDeps = defaultDeps
-): Promise<{ launched: boolean; reason?: string }> {
+): Promise<{ launched: boolean; source?: "saf" | "internal"; reason?: string }> {
   if (!deps.isNativeAndroid()) {
     const reason =
       "Launching installed games is only available inside the Android app.";
@@ -128,6 +143,43 @@ export async function launchAndroidCave(
     return { launched: false, reason };
   }
 
+  const gameId = cave.game?.id ?? 0;
+  const title = cave.game?.title || "HTML5 Game";
+
+  // 1. Prefer a valid completed exported SAF installation if present.
+  const exportJob =
+    gameId > 0 && deps.getAutoExportJob ? deps.getAutoExportJob(gameId) : null;
+  if (
+    exportJob &&
+    exportJob.status === "completed" &&
+    exportJob.treeUri &&
+    exportJob.folderName &&
+    deps.listSafExportedFiles
+  ) {
+    try {
+      const safListed = await deps.listSafExportedFiles(
+        exportJob.treeUri,
+        exportJob.folderName
+      );
+      if (safListed.ok && safListed.files.length > 0) {
+        const safEntry = resolveHtmlEntryPoint(safListed.files);
+        if (safEntry) {
+          await deps.launchHtmlGame({
+            gameId,
+            title,
+            safTreeUri: exportJob.treeUri,
+            safFolderName: exportJob.folderName,
+            entryPath: safEntry,
+          });
+          return { launched: true, source: "saf" };
+        }
+      }
+    } catch {
+      // Exported SAF copy unavailable/revoked — fall back cleanly to app-private copy.
+    }
+  }
+
+  // 2. Fallback to the verified app-private Butler installation.
   let storage: AndroidStorageInfo;
   try {
     storage = await deps.getStorageInfo();
@@ -172,22 +224,22 @@ export async function launchAndroidCave(
 
   const entryPath = resolveHtmlEntryPoint(listed.files);
   if (!entryPath) {
-    const title = cave.game?.title || "This game";
+    const displayTitle = cave.game?.title || "This game";
     const reason = isHtmlUpload(upload)
       ? "No valid HTML entry file (such as index.html) was found inside the installed game folder."
-      : `${title} does not contain a runnable HTML5 entry point for Android.`;
-    openErrorDialog(store, title, reason);
+      : `${displayTitle} does not contain a runnable HTML5 entry point for Android.`;
+    openErrorDialog(store, displayTitle, reason);
     return { launched: false, reason };
   }
 
   try {
     await deps.launchHtmlGame({
-      gameId: cave.game?.id ?? 0,
-      title: cave.game?.title || "HTML5 Game",
+      gameId,
+      title,
       relativeSubdir: subdir,
       entryPath,
     });
-    return { launched: true };
+    return { launched: true, source: "internal" };
   } catch (err) {
     const reason = sanitizeUserErrorMessage(
       err,

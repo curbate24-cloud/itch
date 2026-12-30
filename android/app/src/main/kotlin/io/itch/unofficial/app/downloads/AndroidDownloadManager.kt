@@ -1548,7 +1548,8 @@ class AndroidDownloadManager(
 
             val parentOutcome = safFileOps.ensureSubdirectory(validation.uri, parentRel)
             val parentDirUri = parentOutcome.directoryUri
-            if (!parentOutcome.ok || parentDirUri == null) {
+            val parentDoc = parentOutcome.directoryDocument
+            if (!parentOutcome.ok || parentDirUri == null || parentDoc == null) {
                 return SafExportOutcome(
                     ok = false,
                     errorCode = parentOutcome.errorCode ?: SafFileOperations.CODE_PROVIDER_ERROR,
@@ -1563,6 +1564,7 @@ class AndroidDownloadManager(
                 mimeType = mimeType,
                 duplicatePolicy = duplicatePolicy,
                 expectedSizeBytes = expectedSizeBytes,
+                parentDocOverride = parentDoc,
             )
             if (!prepared.ok || prepared.fileUri == null) {
                 return SafExportOutcome(

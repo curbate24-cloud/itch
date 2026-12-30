@@ -40,9 +40,11 @@ import {
   type SafCopyStatus,
   type SafCreateFileOptions,
   type SafCreateFileResult,
+  type SafDeleteDirectoryResult,
   type SafDeleteFileOptions,
   type SafDeleteFileResult,
   type SafDirectoryInfo,
+  type SafExportedFilesResult,
   type SafFileEntry,
   type SafFileErrorCode,
   type SafListFilesOptions,
@@ -433,6 +435,32 @@ export const saf = {
     }
     throw new UnsupportedInBrowserError(
       "saf.deleteFile",
+      "requires native Android Storage Access Framework file operations"
+    );
+  },
+
+  listExportedFiles: async (
+    treeUri: string,
+    folderName: string
+  ): Promise<SafExportedFilesResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.safListExportedFiles(treeUri, folderName);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.listExportedFiles",
+      "requires native Android Storage Access Framework file operations"
+    );
+  },
+
+  deleteExportedDirectory: async (
+    treeUri: string,
+    folderName: string
+  ): Promise<SafDeleteDirectoryResult> => {
+    if (isAndroidNative()) {
+      return androidBridge.safDeleteExportedDirectory(treeUri, folderName);
+    }
+    throw new UnsupportedInBrowserError(
+      "saf.deleteExportedDirectory",
       "requires native Android Storage Access Framework file operations"
     );
   },

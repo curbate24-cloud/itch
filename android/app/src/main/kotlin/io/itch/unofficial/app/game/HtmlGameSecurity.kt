@@ -178,6 +178,45 @@ object HtmlGameSecurity {
         return AssetResolution(file = file, mimeType = mimeType, contentEncoding = encoding)
     }
 
+    data class SafAssetRequest(
+        val relativePath: String,
+        val mimeType: String,
+        val contentEncoding: String? = null,
+    )
+
+    /**
+     * Parses and validates a virtual-origin request URL into a safe relative path
+     * plus MIME/encoding metadata for SAF-backed HTML5 game serving.
+     */
+    fun resolveSafAssetRequest(rawUrl: String?): SafAssetRequest? {
+        if (rawUrl.isNullOrBlank()) return null
+        val uri = try {
+            URI(rawUrl)
+        } catch (_: Exception) {
+            return null
+        }
+        if (!VIRTUAL_SCHEME.equals(uri.scheme, ignoreCase = true)) return null
+        if (!VIRTUAL_HOST.equals(uri.host, ignoreCase = true)) return null
+        if (uri.port != -1 && uri.port != 443) return null
+
+        val rawPath = uri.rawPath ?: return null
+        val decodedPath = try {
+            URLDecoder.decode(rawPath, "UTF-8")
+        } catch (_: Exception) {
+            return null
+        }
+        val normalized = decodedPath.trimStart('/')
+        if (normalized.isEmpty() || !isSafeRelativeSubpath(normalized)) return null
+
+        val filename = normalized.substringAfterLast('/')
+        val (mimeType, encoding) = guessMimeAndEncoding(filename)
+        return SafAssetRequest(
+            relativePath = normalized,
+            mimeType = mimeType,
+            contentEncoding = encoding,
+        )
+    }
+
     fun guessMimeAndEncoding(filename: String): Pair<String, String?> {
         val lower = filename.lowercase(Locale.ROOT)
         if (lower.endsWith(".gz")) {

@@ -27,6 +27,10 @@ import {
   setEmbeddedBrowserOverlayState,
   tryConsumeEmbeddedBrowserBack,
 } from "./embedded-browser-state";
+import {
+  pickAutoRestoreProfile,
+  readProfileSessionPrefs,
+} from "./profile-session";
 import { createForegroundResumer, resolveBackAction } from "./session-lifecycle";
 
 /**
@@ -150,6 +154,7 @@ const Layout = () => {
   const profileRef = useRef(profile);
   profileRef.current = profile;
   const restoredSessionRef = useRef<string | null>(null);
+  const autoRestoreAttemptedRef = useRef(false);
 
   useEffect(() => {
     return subscribeContextMenu((menu) => setContextMenu(menu));
@@ -171,33 +176,62 @@ const Layout = () => {
     closeContextMenu();
   }, [activeTabId, currentUrl, currentIndex]);
 
-  // Restore in-memory authenticated session after Android Activity rotation/recreation.
-  // Never calls Profile.UseSavedLogin and remains unauthenticated after cold process restart.
+  // Restore active session on Activity recreation or cold start:
+  // 1. Respect explicit sign-out so "Change user / Sign out" stays on GateScene.
+  // 2. Reuse in-memory OAuth status after Activity rotation/recreation.
+  // 3. Otherwise query Butler's Profile.List and restore lastActiveProfileId
+  //    (or most recent profile) via Profile.UseSavedLogin — zero tokens in JS/localStorage.
   useEffect(() => {
     if (!nativeAndroid || !setupDone || profile) {
       return;
     }
+    const prefs = readProfileSessionPrefs();
+    if (prefs.explicitlyLoggedOut) {
+      return;
+    }
     let cancelled = false;
-    oauth
-      .getStatus()
-      .then((status) => {
-        if (cancelled || status.phase !== "SUCCEEDED" || !status.profile) {
+    (async () => {
+      try {
+        const status = await oauth.getStatus();
+        if (cancelled) {
           return;
         }
-        const key = status.sessionId || `profile-${status.profile.id}`;
-        if (restoredSessionRef.current === key) {
+        if (status.phase === "SUCCEEDED" && status.profile) {
+          const key = status.sessionId || `profile-${status.profile.id}`;
+          if (restoredSessionRef.current !== key) {
+            restoredSessionRef.current = key;
+            dispatch(
+              actions.loginSucceeded({
+                profile: toButlerProfile(status.profile),
+              })
+            );
+          }
           return;
         }
-        restoredSessionRef.current = key;
-        dispatch(
-          actions.loginSucceeded({
-            profile: toButlerProfile(status.profile),
-          })
+      } catch {
+        // Fall through to saved-profile restoration from Butler.
+      }
+
+      if (cancelled || autoRestoreAttemptedRef.current) {
+        return;
+      }
+      autoRestoreAttemptedRef.current = true;
+      try {
+        const res = await androidBridge.butlerdCall<{ profiles?: any[] }>(
+          "Profile.List",
+          {}
         );
-      })
-      .catch(() => {
-        // LoginScreen handles any honest status error.
-      });
+        if (cancelled) {
+          return;
+        }
+        const chosen = pickAutoRestoreProfile(res?.profiles ?? [], prefs);
+        if (chosen) {
+          dispatch(actions.useSavedLogin({ profile: chosen }));
+        }
+      } catch {
+        // LoginScreen remains visible and surfaces any honest error.
+      }
+    })();
     return () => {
       cancelled = true;
     };
@@ -287,7 +321,7 @@ const Layout = () => {
           setDrawerOpen(false);
           return true;
         case "go_back":
-          if (tryConsumeEmbeddedBrowserBack()) {
+          if (/^https?:\/\//i.test(currentUrl) && tryConsumeEmbeddedBrowserBack()) {
             return true;
           }
           handleGoBack();
@@ -303,6 +337,7 @@ const Layout = () => {
     contextMenu,
     drawerOpen,
     canGoBack,
+    currentUrl,
     dispatch,
     wind,
     handleGoBack,

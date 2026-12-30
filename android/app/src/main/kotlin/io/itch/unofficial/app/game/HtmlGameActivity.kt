@@ -26,10 +26,12 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import io.itch.unofficial.app.SafFileOperations
 import io.itch.unofficial.app.downloads.AndroidDownloadManager
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 
 /**
  * Isolated full-screen Android Activity for playing installed HTML5 browser games.
@@ -51,6 +53,8 @@ class HtmlGameActivity : AppCompatActivity() {
         const val EXTRA_RELATIVE_SUBDIR = "io.itch.unofficial.app.game.EXTRA_RELATIVE_SUBDIR"
         const val EXTRA_ENTRY_PATH = "io.itch.unofficial.app.game.EXTRA_ENTRY_PATH"
         const val EXTRA_GAME_ID = "io.itch.unofficial.app.game.EXTRA_GAME_ID"
+        const val EXTRA_SAF_TREE_URI = "io.itch.unofficial.app.game.EXTRA_SAF_TREE_URI"
+        const val EXTRA_SAF_FOLDER_NAME = "io.itch.unofficial.app.game.EXTRA_SAF_FOLDER_NAME"
 
         fun createIntent(
             context: Context,
@@ -62,6 +66,23 @@ class HtmlGameActivity : AppCompatActivity() {
             return Intent(context, HtmlGameActivity::class.java).apply {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_RELATIVE_SUBDIR, relativeSubdir)
+                putExtra(EXTRA_ENTRY_PATH, entryPath)
+                putExtra(EXTRA_GAME_ID, gameId)
+            }
+        }
+
+        fun createSafIntent(
+            context: Context,
+            title: String,
+            safTreeUri: String,
+            safFolderName: String,
+            entryPath: String,
+            gameId: Long = 0L,
+        ): Intent {
+            return Intent(context, HtmlGameActivity::class.java).apply {
+                putExtra(EXTRA_TITLE, title)
+                putExtra(EXTRA_SAF_TREE_URI, safTreeUri)
+                putExtra(EXTRA_SAF_FOLDER_NAME, safFolderName)
                 putExtra(EXTRA_ENTRY_PATH, entryPath)
                 putExtra(EXTRA_GAME_ID, gameId)
             }
@@ -179,6 +200,34 @@ class HtmlGameActivity : AppCompatActivity() {
         root.addView(fsContainer)
         setContentView(root)
 
+        val safTreeUri = intent.getStringExtra(EXTRA_SAF_TREE_URI)?.trim()
+        val safFolderName = intent.getStringExtra(EXTRA_SAF_FOLDER_NAME)?.trim()
+
+        if (!safTreeUri.isNullOrEmpty() && !safFolderName.isNullOrEmpty()) {
+            if (entryPath.isNullOrEmpty() || !HtmlGameSecurity.isHtmlEntryPath(entryPath)) {
+                showError("Could not safely locate the HTML5 entry file in the exported SAF folder.")
+                setupBackHandler()
+                return
+            }
+            val safOps = SafFileOperations(applicationContext)
+            val probe = safOps.openExportedAssetStream(safTreeUri, safFolderName, entryPath)
+            if (!probe.ok || probe.inputStream == null) {
+                showError(probe.errorMessage ?: "Exported SAF game folder is missing or access was revoked.")
+                setupBackHandler()
+                return
+            }
+            try {
+                probe.inputStream.close()
+            } catch (_: Exception) {
+                // Ignore close error on probe.
+            }
+            entryUrl = HtmlGameSecurity.buildEntryUrl(entryPath)
+            configureWebViewForSaf(wv, safOps, safTreeUri, safFolderName)
+            setupBackHandler()
+            loadGame()
+            return
+        }
+
         val installsRoot = AndroidDownloadManager.installsDir(applicationContext)
         val resolvedRoot = HtmlGameSecurity.resolveGameInstallRoot(installsRoot, relativeSubdir)
         val resolvedEntry = if (resolvedRoot != null) {
@@ -294,6 +343,46 @@ class HtmlGameActivity : AppCompatActivity() {
     }
 
     private fun configureWebView(wv: WebView, rootDir: File) {
+        configureWebViewWithResolver(wv) { url ->
+            val asset = HtmlGameSecurity.resolveRequestAsset(rootDir, url) ?: return@configureWebViewWithResolver null
+            ResolvedAsset(
+                mimeType = asset.mimeType,
+                contentEncoding = asset.contentEncoding,
+                stream = FileInputStream(asset.file),
+            )
+        }
+    }
+
+    private fun configureWebViewForSaf(
+        wv: WebView,
+        safOps: SafFileOperations,
+        safTreeUri: String,
+        safFolderName: String,
+    ) {
+        configureWebViewWithResolver(wv) { url ->
+            val req = HtmlGameSecurity.resolveSafAssetRequest(url) ?: return@configureWebViewWithResolver null
+            val res = safOps.openExportedAssetStream(safTreeUri, safFolderName, req.relativePath)
+            if (!res.ok || res.inputStream == null) {
+                return@configureWebViewWithResolver null
+            }
+            ResolvedAsset(
+                mimeType = req.mimeType,
+                contentEncoding = req.contentEncoding,
+                stream = res.inputStream,
+            )
+        }
+    }
+
+    private data class ResolvedAsset(
+        val mimeType: String,
+        val contentEncoding: String?,
+        val stream: InputStream,
+    )
+
+    private fun configureWebViewWithResolver(
+        wv: WebView,
+        resolveAsset: (url: String) -> ResolvedAsset?,
+    ) {
         wv.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
                 view: WebView?,
@@ -304,16 +393,16 @@ class HtmlGameActivity : AppCompatActivity() {
                 if (!url.startsWith(HtmlGameSecurity.VIRTUAL_ORIGIN, ignoreCase = true)) {
                     return null
                 }
-                val asset = HtmlGameSecurity.resolveRequestAsset(rootDir, url)
-                    ?: return WebResourceResponse(
-                        "text/plain",
-                        "UTF-8",
-                        404,
-                        "Not Found",
-                        mapOf("X-Content-Type-Options" to "nosniff"),
-                        ByteArrayInputStream("Asset not found".toByteArray(Charsets.UTF_8))
-                    )
                 return try {
+                    val asset = resolveAsset(url)
+                        ?: return WebResourceResponse(
+                            "text/plain",
+                            "UTF-8",
+                            404,
+                            "Not Found",
+                            mapOf("X-Content-Type-Options" to "nosniff"),
+                            ByteArrayInputStream("Asset not found".toByteArray(Charsets.UTF_8))
+                        )
                     val headers = mutableMapOf(
                         "Cache-Control" to "no-store",
                         "X-Content-Type-Options" to "nosniff",
@@ -334,7 +423,7 @@ class HtmlGameActivity : AppCompatActivity() {
                         200,
                         "OK",
                         headers,
-                        FileInputStream(asset.file)
+                        asset.stream
                     )
                 } catch (_: Exception) {
                     WebResourceResponse(

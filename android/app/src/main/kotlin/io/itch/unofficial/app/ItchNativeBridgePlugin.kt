@@ -1586,11 +1586,103 @@ class ItchNativeBridgePlugin : Plugin() {
     }
 
     @PluginMethod
+    fun safListExportedFiles(call: PluginCall) {
+        val treeUri = call.getString("treeUri")?.trim().orEmpty()
+        val folderName = call.getString("folderName")?.trim().orEmpty()
+        runInBackground(call, "saf.listExportedFiles") {
+            val res = safFileOps.listExportedFiles(treeUri, folderName)
+            val filesArr = org.json.JSONArray()
+            for (item in res.files) {
+                val obj = org.json.JSONObject()
+                obj.put("relativePath", item.relativePath)
+                obj.put("sizeBytes", item.sizeBytes)
+                obj.put("mimeType", item.mimeType ?: org.json.JSONObject.NULL)
+                filesArr.put(obj)
+            }
+            val payload = JSObject()
+                .put("ok", res.ok)
+                .put("files", filesArr)
+                .put("totalSizeBytes", res.totalSizeBytes)
+                .put("errorCode", res.errorCode ?: org.json.JSONObject.NULL)
+                .put("errorMessage", res.errorMessage ?: org.json.JSONObject.NULL)
+            call.resolve(payload)
+        }
+    }
+
+    @PluginMethod
+    fun safDeleteExportedDirectory(call: PluginCall) {
+        val treeUri = call.getString("treeUri")?.trim().orEmpty()
+        val folderName = call.getString("folderName")?.trim().orEmpty()
+        runInBackground(call, "saf.deleteExportedDirectory") {
+            val res = safFileOps.deleteExportedDirectory(treeUri, folderName)
+            val payload = JSObject()
+                .put("ok", res.ok)
+                .put("deleted", res.deleted)
+                .put("errorCode", res.errorCode ?: org.json.JSONObject.NULL)
+                .put("errorMessage", res.errorMessage ?: org.json.JSONObject.NULL)
+            call.resolve(payload)
+        }
+    }
+
+    @PluginMethod
     fun launchHtmlGame(call: PluginCall) {
         val title = call.getString("title")?.trim().takeIf { !it.isNullOrEmpty() } ?: "HTML5 Game"
         val relativeSubdir = call.getString("relativeSubdir")?.trim().orEmpty()
+        val safTreeUri = call.getString("safTreeUri")?.trim().orEmpty()
+        val safFolderName = call.getString("safFolderName")?.trim().orEmpty()
         val entryPath = call.getString("entryPath")?.trim().orEmpty()
         val gameId = call.getDouble("gameId")?.toLong() ?: call.getInt("gameId")?.toLong() ?: 0L
+
+        val currentActivity = activity
+        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
+            rejectTyped(
+                call,
+                CODE_NO_HANDLER,
+                "htmlGame.launch",
+                "No active Android activity available to launch HTML5 game."
+            )
+            return
+        }
+
+        val useSaf = safTreeUri.isNotEmpty() && safFolderName.isNotEmpty()
+        if (useSaf) {
+            if (!HtmlGameSecurity.isHtmlEntryPath(entryPath)) {
+                rejectTyped(
+                    call,
+                    CODE_INVALID_ARGUMENT,
+                    "htmlGame.launch",
+                    "No valid HTML entry file found for this exported game."
+                )
+                return
+            }
+            val launchIntent = HtmlGameActivity.createSafIntent(
+                context = currentActivity,
+                title = title,
+                safTreeUri = safTreeUri,
+                safFolderName = safFolderName,
+                entryPath = entryPath,
+                gameId = gameId,
+            )
+            currentActivity.runOnUiThread {
+                try {
+                    currentActivity.startActivity(launchIntent)
+                    call.resolve(
+                        JSObject()
+                            .put("launched", true)
+                            .put("entryPath", entryPath)
+                            .put("source", "saf")
+                    )
+                } catch (ex: Exception) {
+                    rejectTyped(
+                        call,
+                        CODE_NO_HANDLER,
+                        "htmlGame.launch",
+                        ex.message ?: "Failed to launch exported HTML5 game viewer."
+                    )
+                }
+            }
+            return
+        }
 
         val installsRoot = AndroidDownloadManager.installsDir(context.applicationContext)
         val resolvedRoot = HtmlGameSecurity.resolveGameInstallRoot(installsRoot, relativeSubdir)
@@ -1614,17 +1706,6 @@ class ItchNativeBridgePlugin : Plugin() {
             return
         }
 
-        val currentActivity = activity
-        if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
-            rejectTyped(
-                call,
-                CODE_NO_HANDLER,
-                "htmlGame.launch",
-                "No active Android activity available to launch HTML5 game."
-            )
-            return
-        }
-
         val launchIntent = HtmlGameActivity.createIntent(
             context = currentActivity,
             title = title,
@@ -1639,6 +1720,7 @@ class ItchNativeBridgePlugin : Plugin() {
                     JSObject()
                         .put("launched", true)
                         .put("entryPath", entryPath)
+                        .put("source", "internal")
                 )
             } catch (ex: Exception) {
                 rejectTyped(

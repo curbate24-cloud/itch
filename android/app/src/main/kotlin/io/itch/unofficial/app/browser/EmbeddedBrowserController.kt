@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Message
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -93,6 +94,8 @@ class EmbeddedBrowserController(
         applyBounds(xCss, yCss, widthCss, heightCss, scale)
         isVisible = true
         container?.visibility = View.VISIBLE
+        container?.isClickable = true
+        container?.isFocusable = true
         container?.bringToFront()
 
         val wv = webView ?: return
@@ -123,7 +126,14 @@ class EmbeddedBrowserController(
 
     fun hide() {
         isVisible = false
-        container?.visibility = View.GONE
+        container?.apply {
+            clearFocus()
+            isClickable = false
+            isFocusable = false
+            visibility = View.GONE
+        }
+        webView?.clearFocus()
+        flushCookies()
         emitState()
     }
 
@@ -167,6 +177,7 @@ class EmbeddedBrowserController(
     }
 
     fun onPause() {
+        flushCookies()
         try {
             webView?.onPause()
         } catch (_: Throwable) {
@@ -240,20 +251,19 @@ class EmbeddedBrowserController(
                 allowUniversalAccessFromFileURLs = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 javaScriptCanOpenWindowsAutomatically = false
-                setSupportMultipleWindows(false)
+                setSupportMultipleWindows(true)
                 mediaPlaybackRequiresUserGesture = true
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 builtInZoomControls = true
                 displayZoomControls = false
                 cacheMode = WebSettings.LOAD_DEFAULT
-                userAgentString = "$userAgentString itch-android-browser"
             }
 
             try {
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
-                cm.setAcceptThirdPartyCookies(this, false)
+                cm.setAcceptThirdPartyCookies(this, true)
             } catch (_: Throwable) {
                 // Non-fatal if CookieManager is unavailable.
             }
@@ -265,6 +275,49 @@ class EmbeddedBrowserController(
                         currentTitle = clean
                         emitState()
                     }
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?,
+                ): Boolean {
+                    // Safely route popup/target=_blank auth or itch.io links into the
+                    // same isolated WebView (or open external URLs outside the app).
+                    if (!isUserGesture && !isDialog) {
+                        return false
+                    }
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val temp = WebView(activity).apply {
+                        settings.allowFileAccess = false
+                        settings.allowContentAccess = false
+                        settings.javaScriptEnabled = false
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                popupView: WebView?,
+                                request: WebResourceRequest?,
+                            ): Boolean {
+                                val target = request?.url?.toString()
+                                routePopupUrl(target)
+                                destroyPopup(popupView)
+                                return true
+                            }
+
+                            @Suppress("OVERRIDE_DEPRECATION")
+                            override fun shouldOverrideUrlLoading(
+                                popupView: WebView?,
+                                url: String?,
+                            ): Boolean {
+                                routePopupUrl(url)
+                                destroyPopup(popupView)
+                                return true
+                            }
+                        }
+                    }
+                    transport.webView = temp
+                    resultMsg.sendToTarget()
+                    return true
                 }
             }
 
@@ -305,6 +358,7 @@ class EmbeddedBrowserController(
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     isLoading = false
+                    flushCookies()
                     if (!url.isNullOrBlank() && url != "about:blank") {
                         currentUrl = url
                         val gameInfo = ItchBrowserSecurity.extractGamePageInfo(url)
@@ -389,6 +443,39 @@ class EmbeddedBrowserController(
                 true
             }
             is ItchBrowserSecurity.NavigationDecision.Block -> true
+        }
+    }
+
+    private fun routePopupUrl(rawUrl: String?) {
+        when (val decision = ItchBrowserSecurity.classifyNavigation(rawUrl)) {
+            is ItchBrowserSecurity.NavigationDecision.LoadInBrowser -> {
+                loadNormalizedUrl(decision.normalizedUrl)
+            }
+            is ItchBrowserSecurity.NavigationDecision.OpenExternal -> {
+                openExternally(decision.normalizedUrl)
+            }
+            is ItchBrowserSecurity.NavigationDecision.Block -> {
+                // Ignore blocked popup targets.
+            }
+        }
+    }
+
+    private fun destroyPopup(popupView: WebView?) {
+        if (popupView == null) return
+        try {
+            popupView.stopLoading()
+            popupView.removeAllViews()
+            popupView.destroy()
+        } catch (_: Throwable) {
+            // Best-effort cleanup.
+        }
+    }
+
+    private fun flushCookies() {
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Throwable) {
+            // Non-fatal if CookieManager is unavailable.
         }
     }
 

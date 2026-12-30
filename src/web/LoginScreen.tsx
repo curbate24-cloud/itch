@@ -1,20 +1,31 @@
 import { actions } from "common/actions";
+import type { Profile } from "common/butlerd/messages";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Button from "renderer/basics/Button";
 import Icon from "renderer/basics/Icon";
 import Link from "renderer/basics/Link";
 import LoadingCircle from "renderer/basics/LoadingCircle";
-import { useAppDispatch } from "renderer/hooks/redux";
+import { useAppDispatch, useAppSelector } from "renderer/hooks/redux";
+import { useWatcher } from "renderer/hooks/useWatcher";
 import Links from "renderer/scenes/GateScene/Links";
 import styles from "renderer/scenes/GateScene/LoginForm/LoginForm.module.css";
+import RememberedProfiles from "renderer/scenes/GateScene/RememberedProfiles";
 import { T } from "renderer/t";
 import { oauth } from "./bridge";
-import { isAndroidNative, type OAuthStatus } from "./native-bridge";
+import {
+  androidBridge,
+  isAndroidNative,
+  type OAuthStatus,
+} from "./native-bridge";
 import {
   DEFAULT_OAUTH_STATUS,
   deriveOAuthLoginView,
   toButlerProfile,
 } from "./oauth-login-model";
+import {
+  readProfileSessionPrefs,
+  sortProfilesByRecent,
+} from "./profile-session";
 
 interface Props {
   showLegacy: boolean;
@@ -24,31 +35,95 @@ interface Props {
 /**
  * Android/web override for `renderer/scenes/GateScene/LoginScreen`.
  *
- * Scope (Phase 3G.2):
- * - Preserves the original itch.io GateScene / LoginForm styling and controls.
- * - OAuth PKCE only: intentionally excludes password, API-key, TOTP, CAPTCHA,
- *   manual code paste, and saved-profile (`Profile.List`) login on Android.
- * - Keeps the live sign-in button disabled whenever native `liveEnabled` is false.
- * - Receives only secret-free status snapshots from Kotlin; authorization codes,
- *   PKCE verifiers, `state`, authorization URLs, and cookies never enter JS.
+ * Preserves the original itch.io GateScene / RememberedProfiles / LoginForm UI:
+ * - Loads real saved profiles from Butler via `Profile.List` (zero fake accounts).
+ * - Displays upstream `RememberedProfiles` so users can switch accounts, restore
+ *   saved sessions, or forget individual profiles (`Profile.Forget`).
+ * - Allows adding a new account via OAuth PKCE (`forceReplace: true`) without
+ *   deleting existing saved profiles from Butler.
+ * - Never exposes passwords, tokens, PKCE verifiers, or cookies to JS.
  * - Upstream Electron `src/renderer/scenes/GateScene/LoginScreen.tsx` remains untouched.
  */
 const AndroidLoginScreen = (_props: Props) => {
   const dispatch = useAppDispatch();
   const nativeAndroid = isAndroidNative();
+  const setupDone = useAppSelector((rs) => rs.setup.done);
+  const loginError = useAppSelector((rs) => rs.profile.login.error);
+  const blockingOperation = useAppSelector(
+    (rs) => rs.profile.login.blockingOperation
+  );
+
   const [loading, setLoading] = useState(nativeAndroid);
+  const [profilesLoading, setProfilesLoading] = useState(nativeAndroid);
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [showForm, setShowForm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [status, setStatus] = useState<OAuthStatus>(DEFAULT_OAUTH_STATUS);
   const succeededSessionRef = useRef<string | null>(null);
+  const oauthInitiatedByUserRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadProfiles = useCallback(async () => {
+    if (!nativeAndroid || !setupDone) {
+      if (mountedRef.current) {
+        setProfilesLoading(false);
+      }
+      return;
+    }
+    try {
+      const res = await androidBridge.butlerdCall<{ profiles?: Profile[] }>(
+        "Profile.List",
+        {}
+      );
+      if (!mountedRef.current) {
+        return;
+      }
+      const list = sortProfilesByRecent(res?.profiles ?? []);
+      setProfiles(list);
+      if (list.length === 0) {
+        setShowForm(true);
+      }
+    } catch {
+      if (mountedRef.current) {
+        setProfiles([]);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setProfilesLoading(false);
+      }
+    }
+  }, [nativeAndroid, setupDone]);
+
+  useEffect(() => {
+    void loadProfiles();
+  }, [loadProfiles]);
+
+  useWatcher((watcher) => {
+    watcher.on(actions.profilesUpdated, async () => {
+      await loadProfiles();
+    });
+  });
 
   const applyStatus = useCallback(
     (next: OAuthStatus) => {
       setStatus(next);
       setLoading(false);
       if (next.phase === "SUCCEEDED" && next.profile) {
+        const prefs = readProfileSessionPrefs();
+        if (prefs.explicitlyLoggedOut && !oauthInitiatedByUserRef.current) {
+          return;
+        }
         const key = next.sessionId || `profile-${next.profile.id}`;
         if (succeededSessionRef.current !== key) {
           succeededSessionRef.current = key;
+          oauthInitiatedByUserRef.current = false;
           dispatch(
             actions.loginSucceeded({
               profile: toButlerProfile(next.profile),
@@ -122,7 +197,9 @@ const AndroidLoginScreen = (_props: Props) => {
     }
     setSubmitting(true);
     try {
-      const started = await oauth.startLogin();
+      const started = await oauth.startLogin({ forceReplace: true });
+      succeededSessionRef.current = null;
+      oauthInitiatedByUserRef.current = true;
       setStatus((prev) => ({
         ...prev,
         phase: started.phase,
@@ -184,8 +261,35 @@ const AndroidLoginScreen = (_props: Props) => {
     submitting,
   });
 
-  if (view.mode === "loading") {
+  if (view.mode === "loading" || profilesLoading || blockingOperation) {
     return <LoadingCircle wide />;
+  }
+
+  const savedLoginErrorMessage =
+    loginError && typeof loginError.message === "string"
+      ? loginError.message
+      : null;
+
+  const oauthFlowActive =
+    view.mode === "pending" || view.mode === "exchanging";
+
+  if (!showForm && !oauthFlowActive && profiles.length > 0) {
+    return (
+      <>
+        {savedLoginErrorMessage ? (
+          <div className={styles.error}>
+            <div className={styles.header}>
+              <Icon icon="error" />
+              {savedLoginErrorMessage}
+            </div>
+          </div>
+        ) : null}
+        <RememberedProfiles
+          profiles={profiles}
+          showForm={() => setShowForm(true)}
+        />
+      </>
+    );
   }
 
   return (
@@ -197,16 +301,16 @@ const AndroidLoginScreen = (_props: Props) => {
           initiate();
         }}
       >
-        {view.errorMessage ? (
+        {view.errorMessage || savedLoginErrorMessage ? (
           <div className={styles.error}>
             <div className={styles.header}>
               <Icon icon="error" />
-              {view.errorMessage}
+              {view.errorMessage || savedLoginErrorMessage}
             </div>
           </div>
         ) : null}
 
-        {view.mode === "pending" || view.mode === "exchanging" ? (
+        {oauthFlowActive ? (
           <div className={styles.manualCodeSection}>
             <LoadingCircle wide />
             {view.statusMessage ? <p>{view.statusMessage}</p> : null}
@@ -236,6 +340,13 @@ const AndroidLoginScreen = (_props: Props) => {
       {view.canCancel ? (
         <Links>
           <Link label={T(["prompt.action.cancel"])} onClick={cancel} />
+        </Links>
+      ) : profiles.length > 0 ? (
+        <Links>
+          <Link
+            label={T(["login.action.show_remembered"])}
+            onClick={() => setShowForm(false)}
+          />
         </Links>
       ) : null}
     </>

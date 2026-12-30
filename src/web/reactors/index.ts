@@ -1,4 +1,5 @@
 import { actions } from "common/actions";
+import type { Profile } from "common/butlerd/messages";
 import { Logger } from "common/logger";
 import { I18nResources, Modal, Store } from "common/types";
 import uuid from "common/util/uuid";
@@ -8,7 +9,16 @@ import {
   UnsupportedInBrowserError,
 } from "../errors";
 import { androidBridge, isAndroidNative } from "../native-bridge";
-import { advanceAuthEpoch } from "../session-lifecycle";
+import {
+  recordActiveProfileLogin,
+  recordExplicitLogout,
+  recordProfileForgotten,
+} from "../profile-session";
+import {
+  advanceAuthEpoch,
+  getAuthEpoch,
+  isEpochCurrent,
+} from "../session-lifecycle";
 import {
   buildAndroidGameContextMenuTemplate,
   buildAndroidUserMenuTemplate,
@@ -607,30 +617,140 @@ function registerUnsupportedNativeReactors(watcher: Watcher) {
   });
 }
 
-function registerAuthReactors(watcher: Watcher) {
+export interface AuthReactorDeps {
+  isNativeAndroid: () => boolean;
+  butlerdCall: <T = any>(
+    method: string,
+    params?: Record<string, unknown>
+  ) => Promise<T>;
+  resetOAuthSession: () => Promise<unknown>;
+  resetDownloads: (store: Store) => Promise<void>;
+  refreshDownloads: (store: Store) => void;
+  refreshCaves: (store: Store) => void;
+}
+
+const defaultAuthDeps: AuthReactorDeps = {
+  isNativeAndroid: isAndroidNative,
+  butlerdCall: (method, params) => androidBridge.butlerdCall(method, params),
+  resetOAuthSession: () => androidBridge.resetOAuthSession(),
+  resetDownloads: (store) => resetDownloadsOnLogout(store),
+  refreshDownloads: (store) => {
+    void refreshAndroidDownloads(store);
+  },
+  refreshCaves: (store) => {
+    void refreshAndroidCaves(store);
+  },
+};
+
+async function performSavedLogin(
+  store: Store,
+  deps: AuthReactorDeps,
+  profileId: number,
+  username?: string
+): Promise<void> {
+  if (!deps.isNativeAndroid()) {
+    store.dispatch(
+      actions.loginFailed({
+        username,
+        error: new ButlerUnavailableError("Profile.UseSavedLogin"),
+      })
+    );
+    return;
+  }
+
+  // Fence out any stale in-flight requests belonging to a previous account.
+  const epoch = advanceAuthEpoch();
+  store.dispatch(actions.attemptLogin({}));
+
+  try {
+    const res = await deps.butlerdCall<{ profile?: Profile }>(
+      "Profile.UseSavedLogin",
+      { profileId }
+    );
+    if (!isEpochCurrent(epoch)) {
+      return;
+    }
+    const profile = res?.profile;
+    if (!profile) {
+      throw new Error("Butler returned an empty profile.");
+    }
+    await deps.resetDownloads(store);
+    if (!isEpochCurrent(epoch)) {
+      return;
+    }
+    recordActiveProfileLogin(profile.id);
+    store.dispatch(actions.loginSucceeded({ profile }));
+  } catch (err: any) {
+    if (!isEpochCurrent(epoch)) {
+      return;
+    }
+    const message =
+      err?.message || "Could not restore saved account session.";
+    store.dispatch(
+      actions.loginFailed({
+        username,
+        error: {
+          message,
+          stack: err?.stack,
+        },
+      })
+    );
+    store.dispatch(actions.statusMessage({ message }));
+  }
+}
+
+export function registerAndroidAuthReactors(
+  watcher: Watcher,
+  deps: AuthReactorDeps = defaultAuthDeps
+) {
   watcher.on(actions.changeUser, async (store) => {
     store.dispatch(actions.requestLogout({}));
   });
 
-  watcher.on(actions.loginSucceeded, async (store) => {
-    if (isAndroidNative()) {
-      void refreshAndroidDownloads(store);
-      void refreshAndroidCaves(store);
+  watcher.on(actions.useSavedLogin, async (store, action) => {
+    const { profile } = action.payload;
+    await performSavedLogin(store, deps, profile.id, profile.user?.username);
+  });
+
+  watcher.on(actions.useSavedLoginById, async (store, action) => {
+    await performSavedLogin(store, deps, action.payload.profileId);
+  });
+
+  watcher.on(actions.forgetProfile, async (_store, action) => {
+    // RememberedProfiles invokes Profile.Forget directly; here we only drop
+    // our non-secret lastActiveProfileId preference if it matched.
+    recordProfileForgotten(action.payload.profile.id);
+  });
+
+  watcher.on(actions.loginSucceeded, async (store, action) => {
+    const profile = action.payload.profile;
+    if (profile && typeof profile.id === "number") {
+      recordActiveProfileLogin(profile.id);
+    }
+    const epoch = getAuthEpoch();
+    if (deps.isNativeAndroid() && isEpochCurrent(epoch)) {
+      deps.refreshDownloads(store);
+      deps.refreshCaves(store);
     }
   });
 
   watcher.on(actions.requestLogout, async (store) => {
+    recordExplicitLogout();
     advanceAuthEpoch();
-    await resetDownloadsOnLogout(store);
-    if (isAndroidNative()) {
+    await deps.resetDownloads(store);
+    if (deps.isNativeAndroid()) {
       try {
-        await androidBridge.resetOAuthSession();
+        await deps.resetOAuthSession();
       } catch {
         // Still proceed to clear in-memory profile state cleanly.
       }
     }
     store.dispatch(actions.loggedOut({}));
   });
+}
+
+function registerAuthReactors(watcher: Watcher) {
+  registerAndroidAuthReactors(watcher);
 }
 
 export function registerWebReactors(watcher: Watcher) {

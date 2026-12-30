@@ -76,13 +76,31 @@ export interface ButlerRpcResponse<T = unknown> {
 export interface LaunchHtmlGameOptions {
   gameId: number;
   title: string;
-  relativeSubdir: string;
+  relativeSubdir?: string;
+  safTreeUri?: string;
+  safFolderName?: string;
   entryPath: string;
 }
 
 export interface LaunchHtmlGameResult {
   launched: boolean;
   entryPath: string;
+  source?: "internal" | "saf";
+}
+
+export interface SafExportedFilesResult {
+  ok: boolean;
+  files: AndroidInstalledFile[];
+  totalSizeBytes: number;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
+export interface SafDeleteDirectoryResult {
+  ok: boolean;
+  deleted: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
 }
 
 export interface OpenInAppBrowserOptions {
@@ -540,6 +558,14 @@ interface ItchNativeBridgePlugin {
     requestId?: string;
     timeoutMs?: number;
   }): Promise<ButlerRpcResponse<T>>;
+  safListExportedFiles(options: {
+    treeUri: string;
+    folderName: string;
+  }): Promise<SafExportedFilesResult>;
+  safDeleteExportedDirectory(options: {
+    treeUri: string;
+    folderName: string;
+  }): Promise<SafDeleteDirectoryResult>;
   launchHtmlGame(options: LaunchHtmlGameOptions): Promise<LaunchHtmlGameResult>;
   startOAuthLogin(options?: OAuthStartOptions): Promise<OAuthStartResponse>;
   cancelOAuthLogin(options?: OAuthCancelOptions): Promise<OAuthStatus>;
@@ -1498,12 +1524,30 @@ export const androidBridge = {
   ): Promise<PluginListenerHandle> =>
     nativePlugin.addListener("butlerStateChanged", listener),
 
+  safListExportedFiles: (
+    treeUri: string,
+    folderName: string
+  ): Promise<SafExportedFilesResult> =>
+    callNative("saf.listExportedFiles", () =>
+      nativePlugin.safListExportedFiles({ treeUri, folderName })
+    ),
+
+  safDeleteExportedDirectory: (
+    treeUri: string,
+    folderName: string
+  ): Promise<SafDeleteDirectoryResult> =>
+    callNative("saf.deleteExportedDirectory", () =>
+      nativePlugin.safDeleteExportedDirectory({ treeUri, folderName })
+    ),
+
   launchHtmlGame: (options: LaunchHtmlGameOptions): Promise<LaunchHtmlGameResult> =>
     callNative("htmlGame.launch", () =>
       nativePlugin.launchHtmlGame({
         gameId: options.gameId,
         title: options.title,
         relativeSubdir: options.relativeSubdir,
+        safTreeUri: options.safTreeUri,
+        safFolderName: options.safFolderName,
         entryPath: options.entryPath,
       })
     ),

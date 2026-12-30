@@ -134,5 +134,30 @@ class HtmlGameSecurityTest {
         assertEquals(entry.canonicalFile, resolved?.file?.canonicalFile)
         assertEquals("text/html", resolved?.mimeType)
     }
-}
 
+    @Test
+    fun resolveSafAssetRequest_validatesOriginTraversalAndMimeTypes() {
+        val html = HtmlGameSecurity.resolveSafAssetRequest("https://game.itch-local/index.html")
+        assertNotNull(html)
+        assertEquals("index.html", html?.relativePath)
+        assertEquals("text/html", html?.mimeType)
+        assertNull(html?.contentEncoding)
+
+        val wasmGz = HtmlGameSecurity.resolveSafAssetRequest(
+            "https://game.itch-local/Build/My%20Game.wasm.gz"
+        )
+        assertNotNull(wasmGz)
+        assertEquals("Build/My Game.wasm.gz", wasmGz?.relativePath)
+        assertEquals("application/wasm", wasmGz?.mimeType)
+        assertEquals("gzip", wasmGz?.contentEncoding)
+
+        assertNull(HtmlGameSecurity.resolveSafAssetRequest("https://game.itch-local/%2e%2e/secret.txt"))
+        assertNull(HtmlGameSecurity.resolveSafAssetRequest("https://game.itch-local/assets/../index.html"))
+        assertNull(HtmlGameSecurity.resolveSafAssetRequest("https://game.itch-local/assets\\index.html"))
+        assertNull(HtmlGameSecurity.resolveSafAssetRequest("https://game.itch-local/a:b.html"))
+        assertNull(HtmlGameSecurity.resolveSafAssetRequest("http://game.itch-local/index.html"))
+        assertNull(HtmlGameSecurity.resolveSafAssetRequest("https://evil.example/index.html"))
+        assertNull(HtmlGameSecurity.resolveSafAssetRequest("https://game.itch-local:8443/index.html"))
+        assertNull(HtmlGameSecurity.resolveSafAssetRequest("https://game.itch-local/"))
+    }
+}

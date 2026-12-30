@@ -36,6 +36,10 @@ const moduleOverrides = new Map([
     "renderer/modal-widgets/PlanInstall",
     path.resolve(webDir, "PlanInstall.tsx"),
   ],
+  [
+    "renderer/modal-widgets/ManageCave",
+    path.resolve(webDir, "ManageCave.tsx"),
+  ],
   ["common/os/platform", path.resolve(webDir, "platform.ts")],
   ["common/ipc", path.resolve(webDir, "ipc-types.ts")],
   ["url", path.resolve(webDir, "node-shims/url.ts")],
@@ -78,6 +82,18 @@ const webOverridesPlugin = {
           path: path.resolve(
             __dirname,
             "src/renderer/pages/DownloadsPage/index.tsx"
+          ),
+        };
+      }
+      // Allow src/web/ManageCave.tsx to wrap the unmodified upstream ManageCave
+      if (
+        args.path === "renderer/modal-widgets/ManageCave" &&
+        args.importer.startsWith(webDir)
+      ) {
+        return {
+          path: path.resolve(
+            __dirname,
+            "src/renderer/modal-widgets/ManageCave.tsx"
           ),
         };
       }
