@@ -440,14 +440,13 @@ test("static source contracts enforce Phase 3I embedded browser, SAF subdir, and
     "utf8"
   );
   assert.ok(browserPage.includes("visibilitySeqRef"));
-  assert.ok(
-    browserPage.includes(
-      "!visibleRef.current || overlayHiddenRef.current || !next.visible"
-    )
-  );
+  assert.ok(browserPage.includes("next.tabId !== tab"));
+  assert.ok(browserPage.includes("!visibleRef.current"));
+  assert.ok(browserPage.includes("overlayHiddenRef.current"));
+  assert.ok(browserPage.includes("!next.visible"));
 
   const layout = fs.readFileSync(path.join(root, "src/web/Layout.tsx"), "utf8");
-  assert.ok(layout.includes("/^https?:\\/\\//i.test(currentUrl) && tryConsumeEmbeddedBrowserBack()"));
+  assert.ok(layout.includes("tryConsumeEmbeddedBrowserBack(activeTabId)"));
 
   const css = fs.readFileSync(
     path.join(root, "src/web/android-mobile.css"),
@@ -456,4 +455,106 @@ test("static source contracts enforce Phase 3I embedded browser, SAF subdir, and
   assert.ok(css.includes("@media (orientation: landscape) and (max-height: 580px)"));
   assert.ok(css.includes("text-overflow: ellipsis"));
   assert.ok(css.includes("flex-wrap: nowrap"));
+});
+
+test("single BrowserBar, viewport width clamping, per-tab WebView isolation, and Explore/drawer sync", async () => {
+  const {
+    areBrowserUrlsEquivalent,
+    computeEmbeddedViewportBounds,
+    registerEmbeddedBrowserBackConsumer,
+    resetEmbeddedBrowserCoordStateForTests,
+    resolveShowTargetUrl,
+    tryConsumeEmbeddedBrowserBack,
+  } = await import("./embedded-browser-state");
+
+  // 1. Per-tab back consumers never cross-talk between tabs.
+  resetEmbeddedBrowserCoordStateForTests();
+  const calls: string[] = [];
+  const unregA = registerEmbeddedBrowserBackConsumer(() => {
+    calls.push("tab-a");
+    return true;
+  }, "tab-a");
+  const unregB = registerEmbeddedBrowserBackConsumer(() => {
+    calls.push("tab-b");
+    return false;
+  }, "tab-b");
+  assert.equal(tryConsumeEmbeddedBrowserBack("tab-a"), true);
+  assert.equal(tryConsumeEmbeddedBrowserBack("tab-b"), false);
+  assert.equal(tryConsumeEmbeddedBrowserBack("tab-c"), false);
+  assert.deepEqual(calls, ["tab-a", "tab-b"]);
+  unregA();
+  assert.equal(tryConsumeEmbeddedBrowserBack("tab-a"), false);
+  unregB();
+
+  // 2. Viewport bounds strictly clamp to the visible screen size (no right-edge overflow).
+  assert.deepEqual(
+    computeEmbeddedViewportBounds(
+      { left: 240, top: 80, width: 900, height: 500 },
+      2,
+      { width: 800, height: 480 }
+    ),
+    { x: 240, y: 80, width: 560, height: 400, scale: 2 }
+  );
+
+  // 3. Explore / drawer close target resolution always loads the requested URL on
+  //    fresh mount or route mismatch, and skips reloading on same-page drawer toggle.
+  assert.equal(areBrowserUrlsEquivalent("https://itch.io", "https://itch.io/"), true);
+  assert.equal(
+    resolveShowTargetUrl({
+      resolvedRouteUrl: "https://itch.io",
+      lastWebViewUrl: "https://creator.itch.io/game",
+      forceInitialLoad: true,
+    }),
+    "https://itch.io"
+  );
+  assert.equal(
+    resolveShowTargetUrl({
+      resolvedRouteUrl: "https://itch.io",
+      lastWebViewUrl: "https://itch.io/",
+      forceInitialLoad: false,
+    }),
+    undefined
+  );
+  assert.equal(
+    resolveShowTargetUrl({
+      resolvedRouteUrl: "https://itch.io",
+      lastWebViewUrl: "https://creator.itch.io/game",
+      forceInitialLoad: false,
+    }),
+    "https://itch.io"
+  );
+
+  // 4. Static invariants: no duplicate nav buttons in BrowserPage, per-tab plugin map,
+  //    and zero @JavascriptInterface / addJavascriptInterface in EmbeddedBrowserController.
+  const root = process.cwd();
+  const browserPage = fs.readFileSync(
+    path.join(root, "src/web/BrowserPage.tsx"),
+    "utf8"
+  );
+  assert.ok(browserPage.includes("<BrowserBar />"));
+  assert.ok(!browserPage.includes("android-embedded-browser-bar"));
+  assert.ok(!browserPage.includes('icon="arrow-left"'));
+  assert.ok(!browserPage.includes('icon="arrow-right"'));
+  assert.ok(browserPage.includes("next.tabId !== tab"));
+  assert.ok(browserPage.includes("tabId: tab"));
+
+  const plugin = fs.readFileSync(
+    path.join(
+      root,
+      "android/app/src/main/kotlin/io/itch/unofficial/app/ItchNativeBridgePlugin.kt"
+    ),
+    "utf8"
+  );
+  assert.ok(plugin.includes("private val embeddedBrowsers = LinkedHashMap<String, EmbeddedBrowserController>"));
+  assert.ok(plugin.includes('put("tabId", snapshot.tabId)'));
+  assert.ok(plugin.includes("if (id != tabId && other.isCurrentlyVisible())"));
+
+  const css = fs.readFileSync(
+    path.join(root, "src/web/android-mobile.css"),
+    "utf8"
+  );
+  assert.ok(css.includes(".android-hub-shell .meat-tab section"));
+  assert.ok(css.includes("min-width: 0;"));
+  assert.ok(css.includes("max-width: 100%;"));
+  assert.ok(!css.includes(".android-embedded-browser-bar"));
 });

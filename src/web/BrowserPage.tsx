@@ -3,19 +3,24 @@ import { actions } from "common/actions";
 import { ambientTab, ambientWind } from "common/util/navigation";
 import Button from "renderer/basics/Button";
 import Icon from "renderer/basics/Icon";
-import IconButton from "renderer/basics/IconButton";
-import { dispatchTabPageUpdate } from "renderer/helpers/tab-utils";
+import {
+  dispatchTabLoadingStateChanged,
+  dispatchTabPageUpdate,
+} from "renderer/helpers/tab-utils";
 import { useAppDispatch, useAppSelector } from "renderer/hooks/redux";
 import { useTab } from "renderer/hooks/useTab";
+import { useWatcher } from "renderer/hooks/useWatcher";
 import BrowserBar from "renderer/pages/BrowserPage/BrowserBar";
 import BrowserContext from "renderer/pages/BrowserPage/BrowserContext";
 import Page from "renderer/pages/common/Page";
 import { MeatProps } from "renderer/scenes/HubScene/Meats/types";
 import { embeddedBrowser, type EmbeddedBrowserState } from "web/bridge";
 import {
+  areBrowserUrlsEquivalent,
   computeEmbeddedViewportBounds,
   isEmbeddedBrowserSuppressed,
   registerEmbeddedBrowserBackConsumer,
+  resolveShowTargetUrl,
   subscribeEmbeddedBrowserOverlay,
 } from "web/embedded-browser-state";
 import {
@@ -29,13 +34,14 @@ import { sanitizeUserErrorMessage } from "web/reactors/downloads";
 /**
  * Android/Web implementation of `src/renderer/pages/BrowserPage/index.tsx`.
  *
- * Preserves the original desktop layout:
- * - Same `Page`, `BrowserBar`, and bottom `BrowserContext` game action bar
- *   (`StandardGameCover`, `GameStats`, `MainAction`, Add to Collection, Manage).
- * - On native Android, mounts an isolated native `WebView` directly inside the
- *   main content viewport slot (zero `@JavascriptInterface`, zero Capacitor bridge).
- * - Automatically hides the native WebView whenever a modal, mobile drawer,
- *   context menu, or non-browser tab is active.
+ * Preserves the exact original desktop layout:
+ * - Single authentic `BrowserBar` (which renders `FiltersContainer` +
+ *   `NavigationBar` with Back, Forward, Reload/Stop, green `https://` address
+ *   bar, and `more_vert` menu) — zero duplicated navigation controls.
+ * - Isolated per-tab native Android `WebView` mounted inside the content
+ *   viewport slot (zero `@JavascriptInterface`, zero Capacitor bridge).
+ * - Syncs WebView URLs and loading state back into Redux so tab history,
+ *   Explore navigation, and multi-tab browsing remain strictly isolated.
  */
 const BrowserPage = ({ visible }: MeatProps) => {
   const tab = useTab();
@@ -57,17 +63,18 @@ const BrowserPage = ({ visible }: MeatProps) => {
       : DEFAULT_ITCH_HOME_URL;
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
-  const lastNavigatedUrlRef = useRef<string>(resolvedRouteUrl);
+  const lastWebViewUrlRef = useRef<string | null>(null);
+  const needsRouteLoadRef = useRef<boolean>(true);
+  const pendingNavRef = useRef<{ url: string; startedAt: number } | null>(null);
   const webStateRef = useRef<EmbeddedBrowserState | null>(null);
   const visibilitySeqRef = useRef(0);
 
-  const [address, setAddress] = useState(resolvedRouteUrl);
-  const [addressFocused, setAddressFocused] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [overlayHidden, setOverlayHidden] = useState(() =>
     isEmbeddedBrowserSuppressed()
   );
   const [webState, setWebState] = useState<EmbeddedBrowserState>({
+    tabId: tab,
     url: resolvedRouteUrl,
     title: "",
     loading: false,
@@ -85,10 +92,21 @@ const BrowserPage = ({ visible }: MeatProps) => {
   visibleRef.current = visible;
   const overlayHiddenRef = useRef(overlayHidden);
   overlayHiddenRef.current = overlayHidden;
-  const addressFocusedRef = useRef(addressFocused);
-  addressFocusedRef.current = addressFocused;
+  const resolvedRouteUrlRef = useRef(resolvedRouteUrl);
+  resolvedRouteUrlRef.current = resolvedRouteUrl;
   const currentResourceRef = useRef(currentResource);
   currentResourceRef.current = currentResource;
+
+  // Mark that the native WebView must navigate when Redux changes this tab's URL
+  // (e.g., clicking Explore, Back/Forward, typing in NavigationBar), even if
+  // that change happens while the mobile drawer or a modal is open.
+  const prevRouteUrlRef = useRef<string>(resolvedRouteUrl);
+  if (!areBrowserUrlsEquivalent(prevRouteUrlRef.current, resolvedRouteUrl)) {
+    prevRouteUrlRef.current = resolvedRouteUrl;
+    if (!areBrowserUrlsEquivalent(lastWebViewUrlRef.current, resolvedRouteUrl)) {
+      needsRouteLoadRef.current = true;
+    }
+  }
 
   useEffect(() => {
     return subscribeEmbeddedBrowserOverlay((hidden) => {
@@ -96,46 +114,69 @@ const BrowserPage = ({ visible }: MeatProps) => {
     });
   }, []);
 
-  const activeUrl = webState.url || resolvedRouteUrl;
   const shouldShowNativeView = nativeAndroid && visible && !overlayHidden;
 
-  // Keep native WebView bounds synchronized with the exact viewport slot inside
-  // the desktop BrowserPage shell. Uses a monotonic sequence guard so an async
-  // show() never resolves after the user switches to Explore/Library/Downloads.
+  // Wire authentic desktop NavigationBar Reload / Stop buttons directly to this
+  // tab's isolated native WebView.
+  useWatcher((w) => {
+    w.on(actions.tabReloaded, async (_store, action) => {
+      if (!nativeAndroid || !visibleRef.current) return;
+      if (action.payload.wind !== wind || action.payload.tab !== tab) return;
+      void embeddedBrowser.reload(tab).catch(() => {});
+    });
+
+    w.on(actions.tabStop, async (_store, action) => {
+      if (!nativeAndroid || !visibleRef.current) return;
+      if (action.payload.wind !== wind || action.payload.tab !== tab) return;
+      void embeddedBrowser.stop(tab).catch(() => {});
+    });
+  });
+
+  const getClampedViewportBounds = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el) return null;
+    return computeEmbeddedViewportBounds(
+      el.getBoundingClientRect(),
+      window.devicePixelRatio,
+      { width: window.innerWidth, height: window.innerHeight }
+    );
+  }, []);
+
+  // Keep this tab's native WebView bounds and visibility synchronized with its
+  // exact viewport slot inside the desktop BrowserPage shell. Uses a monotonic
+  // sequence guard so an async show() never resolves after switching away.
   const syncNativeViewport = useCallback(
     async (urlToLoad?: string) => {
       if (!nativeAndroid) return;
       const seq = ++visibilitySeqRef.current;
       if (!visibleRef.current || overlayHiddenRef.current) {
-        await embeddedBrowser.hide().catch(() => {});
+        await embeddedBrowser.hide(tab).catch(() => {});
         return;
       }
-      const el = viewportRef.current;
-      if (!el) {
-        await embeddedBrowser.hide().catch(() => {});
-        return;
-      }
-      const bounds = computeEmbeddedViewportBounds(
-        el.getBoundingClientRect(),
-        window.devicePixelRatio
-      );
+      const bounds = getClampedViewportBounds();
       if (!bounds) {
-        await embeddedBrowser.hide().catch(() => {});
+        await embeddedBrowser.hide(tab).catch(() => {});
         return;
+      }
+      if (urlToLoad) {
+        pendingNavRef.current = { url: urlToLoad, startedAt: Date.now() };
+        lastWebViewUrlRef.current = urlToLoad;
+        needsRouteLoadRef.current = false;
       }
       try {
         await embeddedBrowser.show({
+          tabId: tab,
           url: urlToLoad,
           ...bounds,
         });
         // If visibility flipped while awaiting the native call, immediately hide
-        // so the WebView cannot appear on top of another app screen.
+        // this tab's WebView so it cannot appear over another screen.
         if (
           visibilitySeqRef.current !== seq ||
           !visibleRef.current ||
           overlayHiddenRef.current
         ) {
-          await embeddedBrowser.hide().catch(() => {});
+          await embeddedBrowser.hide(tab).catch(() => {});
         }
       } catch (err: any) {
         if (visibilitySeqRef.current === seq) {
@@ -148,12 +189,12 @@ const BrowserPage = ({ visible }: MeatProps) => {
         }
       }
     },
-    [nativeAndroid]
+    [nativeAndroid, tab, getClampedViewportBounds]
   );
 
   // Subscribe once per tab to native embedded WebView state events. Strictly
-  // ignores hidden/stale emissions so switching away from BrowserPage never
-  // replays the last WebView URL, title, or game resource over app navigation.
+  // filters by tabId and ignores hidden/stale emissions so switching tabs or
+  // leaving BrowserPage never cross-contaminates other tabs or replays old URLs.
   useEffect(() => {
     if (!nativeAndroid) return;
     let active = true;
@@ -162,15 +203,45 @@ const BrowserPage = ({ visible }: MeatProps) => {
     embeddedBrowser
       .addStateListener((next) => {
         if (!active) return;
-        if (!visibleRef.current || overlayHiddenRef.current || !next.visible) {
+        if (
+          next.tabId !== tab ||
+          !visibleRef.current ||
+          overlayHiddenRef.current ||
+          !next.visible
+        ) {
           return;
         }
         setWebState(next);
         setError(next.error || null);
-        if (next.url && !addressFocusedRef.current) {
-          setAddress(next.url);
-          lastNavigatedUrlRef.current = next.url;
+        dispatchTabLoadingStateChanged({ tab, dispatch }, next.loading);
+
+        const cleanUrl =
+          next.url && /^https?:\/\//i.test(next.url)
+            ? normalizeItchBrowserUrl(next.url)
+            : null;
+        if (cleanUrl) {
+          lastWebViewUrlRef.current = cleanUrl;
+          const pending = pendingNavRef.current;
+          if (pending && areBrowserUrlsEquivalent(cleanUrl, pending.url)) {
+            pendingNavRef.current = null;
+          }
+          if (!areBrowserUrlsEquivalent(cleanUrl, resolvedRouteUrlRef.current)) {
+            const isRedirect =
+              pending !== null && Date.now() - pending.startedAt < 1500;
+            prevRouteUrlRef.current = cleanUrl;
+            resolvedRouteUrlRef.current = cleanUrl;
+            dispatch(
+              actions.evolveTab({
+                wind,
+                tab,
+                url: cleanUrl,
+                replace: isRedirect,
+                fromWebContents: true,
+              })
+            );
+          }
         }
+
         if (next.title) {
           dispatchTabPageUpdate({ tab, dispatch }, { label: next.title });
         }
@@ -184,7 +255,7 @@ const BrowserPage = ({ visible }: MeatProps) => {
         } else if (
           !next.gameId &&
           prevResource?.startsWith("games/") &&
-          next.url &&
+          cleanUrl &&
           !next.loading
         ) {
           dispatchTabPageUpdate({ tab, dispatch }, { resource: "" });
@@ -207,27 +278,26 @@ const BrowserPage = ({ visible }: MeatProps) => {
         listenerHandle.remove().catch(() => {});
       }
     };
-  }, [nativeAndroid, tab, dispatch]);
+  }, [nativeAndroid, tab, wind, dispatch]);
 
-  // Show/hide/resize native WebView whenever visibility, overlay state, or
-  // container layout changes (including BrowserContext bar appearing/hiding!).
+  // Show/hide/resize this tab's native WebView whenever visibility, overlay
+  // state, route URL, or container layout changes.
   useEffect(() => {
     if (!nativeAndroid) return;
     if (!shouldShowNativeView) {
       visibilitySeqRef.current += 1;
-      void embeddedBrowser.hide().catch(() => {});
+      void embeddedBrowser.hide(tab).catch(() => {});
+      dispatchTabLoadingStateChanged({ tab, dispatch }, false);
       return;
     }
 
-    const initialTarget =
-      lastNavigatedUrlRef.current !== resolvedRouteUrl
-        ? resolvedRouteUrl
-        : undefined;
-    if (initialTarget) {
-      lastNavigatedUrlRef.current = initialTarget;
-    }
+    const targetUrl = resolveShowTargetUrl({
+      resolvedRouteUrl,
+      lastWebViewUrl: lastWebViewUrlRef.current,
+      forceInitialLoad: needsRouteLoadRef.current,
+    });
 
-    void syncNativeViewport(initialTarget);
+    void syncNativeViewport(targetUrl);
 
     const el = viewportRef.current;
     const onGeometryChange = () => {
@@ -238,14 +308,13 @@ const BrowserPage = ({ visible }: MeatProps) => {
       ) {
         return;
       }
-      const bounds = computeEmbeddedViewportBounds(
-        viewportRef.current.getBoundingClientRect(),
-        window.devicePixelRatio
-      );
+      const bounds = getClampedViewportBounds();
       if (bounds) {
-        void embeddedBrowser.updateBounds(bounds).catch(() => {});
+        void embeddedBrowser
+          .updateBounds({ tabId: tab, ...bounds })
+          .catch(() => {});
       } else {
-        void embeddedBrowser.hide().catch(() => {});
+        void embeddedBrowser.hide(tab).catch(() => {});
       }
     };
 
@@ -270,34 +339,36 @@ const BrowserPage = ({ visible }: MeatProps) => {
     nativeAndroid,
     shouldShowNativeView,
     resolvedRouteUrl,
+    tab,
+    dispatch,
     syncNativeViewport,
+    getClampedViewportBounds,
   ]);
 
-  // Hide native view on unmount / tab switch and cancel any pending show().
+  // Hide only this tab's native WebView on unmount and cancel pending show().
   useEffect(() => {
     if (!nativeAndroid) return;
     return () => {
       visibilitySeqRef.current += 1;
-      void embeddedBrowser.hide().catch(() => {});
+      void embeddedBrowser.hide(tab).catch(() => {});
     };
-  }, [nativeAndroid]);
+  }, [nativeAndroid, tab]);
 
-  // Wire hardware Back press to unwind embedded WebView history first.
+  // Wire hardware Back press per tab so background tabs never steal back events.
   useEffect(() => {
     if (!nativeAndroid || !visible) return;
     return registerEmbeddedBrowserBackConsumer(() => {
       const state = webStateRef.current;
       if (visibleRef.current && !overlayHiddenRef.current && state?.canGoBack) {
-        void embeddedBrowser.goBack().catch(() => {});
+        void embeddedBrowser.goBack(tab).catch(() => {});
         return true;
       }
       return false;
-    });
-  }, [nativeAndroid, visible]);
+    }, tab);
+  }, [nativeAndroid, visible, tab]);
 
-  const navigateEmbedded = useCallback(
-    async (rawTarget: string) => {
-      setError(null);
+  const navigateExternalFallback = useCallback(
+    (rawTarget: string) => {
       const normalized = normalizeItchBrowserUrl(rawTarget);
       if (!normalized) {
         setError(
@@ -305,61 +376,10 @@ const BrowserPage = ({ visible }: MeatProps) => {
         );
         return;
       }
-      setAddress(normalized);
-      lastNavigatedUrlRef.current = normalized;
-
-      if (!nativeAndroid) {
-        dispatch(actions.openInExternalBrowser({ url: normalized }));
-        return;
-      }
-
-      dispatch(
-        actions.evolveTab({
-          wind,
-          tab,
-          url: normalized,
-          replace: true,
-        })
-      );
-      try {
-        await embeddedBrowser.loadUrl(normalized);
-        await syncNativeViewport();
-      } catch (err: any) {
-        setError(
-          sanitizeUserErrorMessage(
-            err,
-            "Could not load this itch.io page."
-          )
-        );
-      }
+      dispatch(actions.openInExternalBrowser({ url: normalized }));
     },
-    [dispatch, nativeAndroid, syncNativeViewport, tab, wind]
+    [dispatch]
   );
-
-  const handleBack = useCallback(() => {
-    if (nativeAndroid && webState.canGoBack) {
-      void embeddedBrowser.goBack().catch(() => {});
-      return;
-    }
-    dispatch(actions.tabGoBack({ wind, tab }));
-  }, [dispatch, nativeAndroid, tab, webState.canGoBack, wind]);
-
-  const handleForward = useCallback(() => {
-    if (nativeAndroid && webState.canGoForward) {
-      void embeddedBrowser.goForward().catch(() => {});
-      return;
-    }
-    dispatch(actions.tabGoForward({ wind, tab }));
-  }, [dispatch, nativeAndroid, tab, webState.canGoForward, wind]);
-
-  const handleReloadOrStop = useCallback(() => {
-    if (!nativeAndroid) return;
-    if (webState.loading) {
-      void embeddedBrowser.stop().catch(() => {});
-    } else {
-      void embeddedBrowser.reload().catch(() => {});
-    }
-  }, [nativeAndroid, webState.loading]);
 
   if (sleepy && !visible) {
     return null;
@@ -367,54 +387,8 @@ const BrowserPage = ({ visible }: MeatProps) => {
 
   return (
     <Page>
+      <BrowserBar />
       <div className="android-embedded-browser-shell">
-        <div className="android-embedded-browser-bar">
-          <IconButton
-            icon="arrow-left"
-            hint="Back"
-            disabled={!nativeAndroid || !webState.canGoBack}
-            onClick={handleBack}
-          />
-          <IconButton
-            icon="arrow-right"
-            hint="Forward"
-            disabled={!nativeAndroid || !webState.canGoForward}
-            onClick={handleForward}
-          />
-          <IconButton
-            icon={webState.loading ? "cross" : "repeat"}
-            hint={webState.loading ? "Stop" : "Reload"}
-            disabled={!nativeAndroid}
-            onClick={handleReloadOrStop}
-          />
-          <form
-            className="android-embedded-address-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void navigateEmbedded(address);
-            }}
-          >
-            <input
-              type="url"
-              className="android-embedded-address-input"
-              aria-label="itch.io page URL"
-              placeholder="https://itch.io/"
-              value={address}
-              onFocus={() => setAddressFocused(true)}
-              onBlur={() => setAddressFocused(false)}
-              onChange={(e) => setAddress(e.target.value)}
-            />
-          </form>
-          <IconButton
-            icon="open"
-            hint="Open in external browser"
-            onClick={() =>
-              dispatch(actions.openInExternalBrowser({ url: activeUrl }))
-            }
-          />
-          <BrowserBar />
-        </div>
-
         <div
           ref={viewportRef}
           className="android-embedded-browser-viewport"
@@ -438,7 +412,7 @@ const BrowserPage = ({ visible }: MeatProps) => {
                     <Button
                       key={link.id}
                       icon={link.icon}
-                      onClick={() => void navigateEmbedded(link.url)}
+                      onClick={() => navigateExternalFallback(link.url)}
                     >
                       {link.label}
                     </Button>
@@ -452,7 +426,6 @@ const BrowserPage = ({ visible }: MeatProps) => {
             </div>
           ) : null}
         </div>
-
         <BrowserContext />
       </div>
     </Page>

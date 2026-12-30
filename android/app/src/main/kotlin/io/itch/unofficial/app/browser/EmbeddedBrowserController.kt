@@ -39,10 +39,12 @@ import android.widget.TextView
  *   validated strictly against `^games/(\d+)$`.
  */
 class EmbeddedBrowserController(
+    val tabId: String,
     private val activity: Activity,
     private val onStateChanged: (StateSnapshot) -> Unit,
 ) {
     data class StateSnapshot(
+        val tabId: String,
         val url: String,
         val title: String,
         val loading: Boolean,
@@ -100,8 +102,12 @@ class EmbeddedBrowserController(
 
         val wv = webView ?: return
         wv.onResume()
-        if (targetUrl != null && !urlsEquivalent(wv.url, targetUrl)) {
-            loadNormalizedUrl(targetUrl)
+        val needsLoad = targetUrl != null && (
+            !urlsEquivalent(wv.url, targetUrl) ||
+                (isLoading && !urlsEquivalent(currentUrl, targetUrl))
+            )
+        if (needsLoad) {
+            loadNormalizedUrl(targetUrl!!)
         } else if (wv.url.isNullOrBlank()) {
             loadNormalizedUrl(currentUrl)
         } else {
@@ -583,6 +589,7 @@ class EmbeddedBrowserController(
         val wv = webView
         onStateChanged(
             StateSnapshot(
+                tabId = tabId,
                 url = currentUrl,
                 title = currentTitle,
                 loading = isLoading,

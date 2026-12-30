@@ -321,7 +321,10 @@ const Layout = () => {
           setDrawerOpen(false);
           return true;
         case "go_back":
-          if (/^https?:\/\//i.test(currentUrl) && tryConsumeEmbeddedBrowserBack()) {
+          if (
+            /^https?:\/\//i.test(currentUrl) &&
+            tryConsumeEmbeddedBrowserBack(activeTabId)
+          ) {
             return true;
           }
           handleGoBack();
@@ -338,6 +341,7 @@ const Layout = () => {
     drawerOpen,
     canGoBack,
     currentUrl,
+    activeTabId,
     dispatch,
     wind,
     handleGoBack,

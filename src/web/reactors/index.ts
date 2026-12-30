@@ -8,6 +8,7 @@ import {
   ButlerUnavailableError,
   UnsupportedInBrowserError,
 } from "../errors";
+import { embeddedBrowser } from "../bridge";
 import { androidBridge, isAndroidNative } from "../native-bridge";
 import {
   recordActiveProfileLogin,
@@ -274,6 +275,9 @@ function registerNavigationReactors(watcher: Watcher) {
       andFocus = nav.openTabs[idx + 1] ?? nav.openTabs[idx - 1];
     }
     store.dispatch(actions.tabsClosed({ wind, tabs: [tab], andFocus }));
+    if (isAndroidNative()) {
+      void embeddedBrowser.destroy(tab).catch(() => {});
+    }
     if (andFocus) {
       store.dispatch(actions.tabFocused({ wind, tab: andFocus }));
     }
@@ -285,10 +289,16 @@ function registerNavigationReactors(watcher: Watcher) {
     const nav = rs.winds[wind]?.navigation;
     if (!nav || !rs.preferences.enableTabs) return;
     const tab = uuid();
+    const tabsToDestroy = [...nav.openTabs];
     store.dispatch(actions.tabOpened({ wind, url: "itch://new-tab", tab }));
     store.dispatch(
       actions.tabsClosed({ wind, tabs: nav.openTabs, andFocus: tab })
     );
+    if (isAndroidNative()) {
+      for (const oldTab of tabsToDestroy) {
+        void embeddedBrowser.destroy(oldTab).catch(() => {});
+      }
+    }
     store.dispatch(actions.tabFocused({ wind, tab }));
   });
 
@@ -739,6 +749,7 @@ export function registerAndroidAuthReactors(
     advanceAuthEpoch();
     await deps.resetDownloads(store);
     if (deps.isNativeAndroid()) {
+      void embeddedBrowser.destroy().catch(() => {});
       try {
         await deps.resetOAuthSession();
       } catch {

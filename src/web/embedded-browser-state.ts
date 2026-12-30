@@ -15,7 +15,8 @@ let overlayState: OverlayVisibilityState = {
 };
 
 const overlayListeners = new Set<OverlayListener>();
-let activeBackConsumer: (() => boolean) | null = null;
+const backConsumers = new Map<string, () => boolean>();
+let lastRegisteredBackTabId: string | null = null;
 
 export function isEmbeddedBrowserSuppressed(
   state: OverlayVisibilityState = overlayState
@@ -46,30 +47,48 @@ export function subscribeEmbeddedBrowserOverlay(
 }
 
 /**
- * Registers the active embedded WebView back-navigation hook (invoked by
+ * Registers a tab-scoped embedded WebView back-navigation hook (invoked by
  * Layout's Android hardware Back handler after modals/menus/drawer close).
  */
 export function registerEmbeddedBrowserBackConsumer(
-  handler: (() => boolean) | null
+  handler: (() => boolean) | null,
+  tabId = "default"
 ): () => void {
-  activeBackConsumer = handler;
+  if (!handler) {
+    backConsumers.delete(tabId);
+    if (lastRegisteredBackTabId === tabId) {
+      lastRegisteredBackTabId = null;
+    }
+    return () => {};
+  }
+  backConsumers.set(tabId, handler);
+  lastRegisteredBackTabId = tabId;
   return () => {
-    if (activeBackConsumer === handler) {
-      activeBackConsumer = null;
+    if (backConsumers.get(tabId) === handler) {
+      backConsumers.delete(tabId);
+      if (lastRegisteredBackTabId === tabId) {
+        lastRegisteredBackTabId = null;
+      }
     }
   };
 }
 
-export function tryConsumeEmbeddedBrowserBack(): boolean {
-  if (!activeBackConsumer) {
+export function tryConsumeEmbeddedBrowserBack(tabId?: string): boolean {
+  const target = tabId
+    ? backConsumers.get(tabId)
+    : lastRegisteredBackTabId
+      ? backConsumers.get(lastRegisteredBackTabId)
+      : undefined;
+  if (!target) {
     return false;
   }
-  return activeBackConsumer();
+  return target();
 }
 
 export function computeEmbeddedViewportBounds(
   rect: { left: number; top: number; width: number; height: number } | null | undefined,
-  devicePixelRatio?: number
+  devicePixelRatio?: number,
+  viewportSize?: { width: number; height: number } | null
 ): EmbeddedBrowserBounds | null {
   if (!rect) return null;
   const { left, top, width, height } = rect;
@@ -81,7 +100,23 @@ export function computeEmbeddedViewportBounds(
   ) {
     return null;
   }
-  if (width < 1 || height < 1) {
+  const clampedX = Math.max(0, left);
+  const clampedY = Math.max(0, top);
+  let clampedRight = left + width;
+  let clampedBottom = top + height;
+  if (
+    viewportSize &&
+    Number.isFinite(viewportSize.width) &&
+    Number.isFinite(viewportSize.height) &&
+    viewportSize.width > 0 &&
+    viewportSize.height > 0
+  ) {
+    clampedRight = Math.min(clampedRight, viewportSize.width);
+    clampedBottom = Math.min(clampedBottom, viewportSize.height);
+  }
+  const clampedWidth = clampedRight - clampedX;
+  const clampedHeight = clampedBottom - clampedY;
+  if (clampedWidth < 1 || clampedHeight < 1) {
     return null;
   }
   const scale =
@@ -92,12 +127,36 @@ export function computeEmbeddedViewportBounds(
       ? devicePixelRatio
       : 1;
   return {
-    x: Math.max(0, left),
-    y: Math.max(0, top),
-    width,
-    height,
+    x: clampedX,
+    y: clampedY,
+    width: clampedWidth,
+    height: clampedHeight,
     scale,
   };
+}
+
+export function areBrowserUrlsEquivalent(
+  a: string | null | undefined,
+  b: string | null | undefined
+): boolean {
+  if (!a || !b) return false;
+  return a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+}
+
+export function resolveShowTargetUrl(params: {
+  resolvedRouteUrl: string;
+  lastWebViewUrl: string | null;
+  forceInitialLoad: boolean;
+}): string | undefined {
+  if (params.forceInitialLoad) {
+    return params.resolvedRouteUrl;
+  }
+  if (
+    !areBrowserUrlsEquivalent(params.lastWebViewUrl, params.resolvedRouteUrl)
+  ) {
+    return params.resolvedRouteUrl;
+  }
+  return undefined;
 }
 
 export function resetEmbeddedBrowserCoordStateForTests(): void {
@@ -107,5 +166,6 @@ export function resetEmbeddedBrowserCoordStateForTests(): void {
     menuOpen: false,
   };
   overlayListeners.clear();
-  activeBackConsumer = null;
+  backConsumers.clear();
+  lastRegisteredBackTabId = null;
 }

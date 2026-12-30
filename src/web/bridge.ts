@@ -669,45 +669,45 @@ export const embeddedBrowser = {
     }
     return { updated: false };
   },
-  hide: async () => {
+  hide: async (tabId?: string) => {
     if (isAndroidNative()) {
-      return androidBridge.embeddedBrowserHide();
+      return androidBridge.embeddedBrowserHide(tabId);
     }
     return { visible: false };
   },
-  loadUrl: async (url: string) => {
+  loadUrl: async (url: string, tabId?: string) => {
     if (isAndroidNative()) {
-      return androidBridge.embeddedBrowserLoadUrl(url);
+      return androidBridge.embeddedBrowserLoadUrl(url, tabId);
     }
     return { loaded: false };
   },
-  goBack: async () => {
+  goBack: async (tabId?: string) => {
     if (isAndroidNative()) {
-      return androidBridge.embeddedBrowserGoBack();
+      return androidBridge.embeddedBrowserGoBack(tabId);
     }
     return { handled: false };
   },
-  goForward: async () => {
+  goForward: async (tabId?: string) => {
     if (isAndroidNative()) {
-      return androidBridge.embeddedBrowserGoForward();
+      return androidBridge.embeddedBrowserGoForward(tabId);
     }
     return { handled: false };
   },
-  reload: async () => {
+  reload: async (tabId?: string) => {
     if (isAndroidNative()) {
-      return androidBridge.embeddedBrowserReload();
+      return androidBridge.embeddedBrowserReload(tabId);
     }
     return { reloaded: false };
   },
-  stop: async () => {
+  stop: async (tabId?: string) => {
     if (isAndroidNative()) {
-      return androidBridge.embeddedBrowserStop();
+      return androidBridge.embeddedBrowserStop(tabId);
     }
     return { stopped: false };
   },
-  destroy: async () => {
+  destroy: async (tabId?: string) => {
     if (isAndroidNative()) {
-      return androidBridge.embeddedBrowserDestroy();
+      return androidBridge.embeddedBrowserDestroy(tabId);
     }
     return { destroyed: false };
   },

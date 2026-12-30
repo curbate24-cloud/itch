@@ -114,6 +114,7 @@ export interface InAppBrowserResult {
 }
 
 export interface EmbeddedBrowserBounds {
+  tabId?: string;
   x: number;
   y: number;
   width: number;
@@ -126,6 +127,7 @@ export interface EmbeddedBrowserShowOptions extends EmbeddedBrowserBounds {
 }
 
 export interface EmbeddedBrowserState {
+  tabId: string;
   url: string;
   title: string;
   loading: boolean;
@@ -497,15 +499,28 @@ interface ItchNativeBridgePlugin {
   embeddedBrowserUpdateBounds(
     options: EmbeddedBrowserBounds
   ): Promise<{ updated: boolean }>;
-  embeddedBrowserHide(): Promise<{ visible: boolean }>;
+  embeddedBrowserHide(options?: {
+    tabId?: string;
+  }): Promise<{ visible: boolean }>;
   embeddedBrowserLoadUrl(options: {
+    tabId?: string;
     url: string;
   }): Promise<{ loaded: boolean }>;
-  embeddedBrowserGoBack(): Promise<{ handled: boolean }>;
-  embeddedBrowserGoForward(): Promise<{ handled: boolean }>;
-  embeddedBrowserReload(): Promise<{ reloaded: boolean }>;
-  embeddedBrowserStop(): Promise<{ stopped: boolean }>;
-  embeddedBrowserDestroy(): Promise<{ destroyed: boolean }>;
+  embeddedBrowserGoBack(options?: {
+    tabId?: string;
+  }): Promise<{ handled: boolean }>;
+  embeddedBrowserGoForward(options?: {
+    tabId?: string;
+  }): Promise<{ handled: boolean }>;
+  embeddedBrowserReload(options?: {
+    tabId?: string;
+  }): Promise<{ reloaded: boolean }>;
+  embeddedBrowserStop(options?: {
+    tabId?: string;
+  }): Promise<{ stopped: boolean }>;
+  embeddedBrowserDestroy(options?: {
+    tabId?: string;
+  }): Promise<{ destroyed: boolean }>;
   readAppLog(): Promise<{ content: string }>;
   showOpenDialog(): Promise<SafSelectDirectoryResult>;
   selectDirectory(): Promise<SafSelectDirectoryResult>;
@@ -1329,6 +1344,7 @@ export const androidBridge = {
   embeddedBrowserShow: (options: EmbeddedBrowserShowOptions) =>
     callNative("browser.embedded.show", () =>
       nativePlugin.embeddedBrowserShow({
+        tabId: options.tabId,
         url: options.url,
         x: options.x,
         y: options.y,
@@ -1341,6 +1357,7 @@ export const androidBridge = {
   embeddedBrowserUpdateBounds: (options: EmbeddedBrowserBounds) =>
     callNative("browser.embedded.bounds", () =>
       nativePlugin.embeddedBrowserUpdateBounds({
+        tabId: options.tabId,
         x: options.x,
         y: options.y,
         width: options.width,
@@ -1349,39 +1366,39 @@ export const androidBridge = {
       })
     ),
 
-  embeddedBrowserHide: () =>
+  embeddedBrowserHide: (tabId?: string) =>
     callNative("browser.embedded.hide", () =>
-      nativePlugin.embeddedBrowserHide()
+      nativePlugin.embeddedBrowserHide(tabId ? { tabId } : undefined)
     ),
 
-  embeddedBrowserLoadUrl: (url: string) =>
+  embeddedBrowserLoadUrl: (url: string, tabId?: string) =>
     callNative("browser.embedded.loadUrl", () =>
-      nativePlugin.embeddedBrowserLoadUrl({ url })
+      nativePlugin.embeddedBrowserLoadUrl(tabId ? { tabId, url } : { url })
     ),
 
-  embeddedBrowserGoBack: () =>
+  embeddedBrowserGoBack: (tabId?: string) =>
     callNative("browser.embedded.goBack", () =>
-      nativePlugin.embeddedBrowserGoBack()
+      nativePlugin.embeddedBrowserGoBack(tabId ? { tabId } : undefined)
     ),
 
-  embeddedBrowserGoForward: () =>
+  embeddedBrowserGoForward: (tabId?: string) =>
     callNative("browser.embedded.goForward", () =>
-      nativePlugin.embeddedBrowserGoForward()
+      nativePlugin.embeddedBrowserGoForward(tabId ? { tabId } : undefined)
     ),
 
-  embeddedBrowserReload: () =>
+  embeddedBrowserReload: (tabId?: string) =>
     callNative("browser.embedded.reload", () =>
-      nativePlugin.embeddedBrowserReload()
+      nativePlugin.embeddedBrowserReload(tabId ? { tabId } : undefined)
     ),
 
-  embeddedBrowserStop: () =>
+  embeddedBrowserStop: (tabId?: string) =>
     callNative("browser.embedded.stop", () =>
-      nativePlugin.embeddedBrowserStop()
+      nativePlugin.embeddedBrowserStop(tabId ? { tabId } : undefined)
     ),
 
-  embeddedBrowserDestroy: () =>
+  embeddedBrowserDestroy: (tabId?: string) =>
     callNative("browser.embedded.destroy", () =>
-      nativePlugin.embeddedBrowserDestroy()
+      nativePlugin.embeddedBrowserDestroy(tabId ? { tabId } : undefined)
     ),
 
   addEmbeddedBrowserStateListener: (
@@ -1399,6 +1416,10 @@ export const androidBridge = {
           ? obj.gameId
           : null;
       listener({
+        tabId:
+          typeof obj.tabId === "string" && obj.tabId.trim()
+            ? obj.tabId.trim()
+            : "default",
         url: typeof obj.url === "string" ? obj.url : "",
         title: typeof obj.title === "string" ? obj.title : "",
         loading: Boolean(obj.loading),

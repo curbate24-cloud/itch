@@ -143,7 +143,9 @@ class ItchNativeBridgePlugin : Plugin() {
     private lateinit var downloadManager: AndroidDownloadManager
     private val safOperationRegistry = SafOperationRegistry()
     private val directoryPickerActive = AtomicBoolean(false)
-    private var embeddedBrowser: EmbeddedBrowserController? = null
+    private val embeddedBrowsers = LinkedHashMap<String, EmbeddedBrowserController>(8, 0.75f, true)
+    private var activeBrowserTabId: String? = null
+    private val maxEmbeddedBrowsers = 8
 
     override fun load() {
         super.load()
@@ -316,24 +318,30 @@ class ItchNativeBridgePlugin : Plugin() {
     override fun handleOnPause() {
         super.handleOnPause()
         activity?.runOnUiThread {
-            embeddedBrowser?.onPause()
+            for (controller in embeddedBrowsers.values) {
+                controller.onPause()
+            }
         }
     }
 
     override fun handleOnResume() {
         super.handleOnResume()
         activity?.runOnUiThread {
-            embeddedBrowser?.onResume()
+            val activeId = activeBrowserTabId ?: return@runOnUiThread
+            embeddedBrowsers[activeId]?.onResume()
         }
     }
 
     override fun handleOnDestroy() {
         destroyed = true
-        val browserToDestroy = embeddedBrowser
-        embeddedBrowser = null
-        if (browserToDestroy != null) {
+        val browsersToDestroy = embeddedBrowsers.values.toList()
+        embeddedBrowsers.clear()
+        activeBrowserTabId = null
+        if (browsersToDestroy.isNotEmpty()) {
             activity?.runOnUiThread {
-                browserToDestroy.destroy()
+                for (controller in browsersToDestroy) {
+                    controller.destroy()
+                }
             }
         }
         downloadListener?.let { listener ->
@@ -677,14 +685,26 @@ class ItchNativeBridgePlugin : Plugin() {
         }
     }
 
-    private fun getOrCreateEmbeddedBrowser(): EmbeddedBrowserController? {
+    private fun normalizeBrowserTabId(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        return if (trimmed.isEmpty()) "default" else trimmed.take(128)
+    }
+
+    private fun getOrCreateEmbeddedBrowser(tabId: String): EmbeddedBrowserController? {
         val currentActivity = activity ?: return null
         if (currentActivity.isFinishing || currentActivity.isDestroyed) return null
-        val existing = embeddedBrowser
+        val existing = embeddedBrowsers[tabId]
         if (existing != null) return existing
-        val created = EmbeddedBrowserController(currentActivity) { snapshot ->
+        if (embeddedBrowsers.size >= maxEmbeddedBrowsers) {
+            val evictKey = embeddedBrowsers.keys.firstOrNull { it != activeBrowserTabId && it != tabId }
+            if (evictKey != null) {
+                embeddedBrowsers.remove(evictKey)?.destroy()
+            }
+        }
+        val created = EmbeddedBrowserController(tabId, currentActivity) { snapshot ->
             if (destroyed) return@EmbeddedBrowserController
             val payload = JSObject().apply {
+                put("tabId", snapshot.tabId)
                 put("url", snapshot.url)
                 put("title", snapshot.title)
                 put("loading", snapshot.loading)
@@ -697,12 +717,13 @@ class ItchNativeBridgePlugin : Plugin() {
             }
             notifyListeners("embeddedBrowserState", payload)
         }
-        embeddedBrowser = created
+        embeddedBrowsers[tabId] = created
         return created
     }
 
     @PluginMethod
     fun embeddedBrowserShow(call: PluginCall) {
+        val tabId = normalizeBrowserTabId(call.getString("tabId"))
         val rawUrl = call.getString("url")?.trim()
         val x = call.getDouble("x") ?: 0.0
         val y = call.getDouble("y") ?: 0.0
@@ -734,11 +755,18 @@ class ItchNativeBridgePlugin : Plugin() {
                 return@runOnUiThread
             }
             try {
-                val controller = getOrCreateEmbeddedBrowser()
+                for ((id, other) in embeddedBrowsers) {
+                    if (id != tabId && other.isCurrentlyVisible()) {
+                        other.onPause()
+                        other.hide()
+                    }
+                }
+                val controller = getOrCreateEmbeddedBrowser(tabId)
                 if (controller == null) {
                     rejectTyped(call, CODE_NO_HANDLER, "browser.embedded", "Activity is unavailable.")
                     return@runOnUiThread
                 }
+                activeBrowserTabId = tabId
                 controller.show(rawUrl, x, y, width, height, scale)
                 call.resolve(JSObject().put("visible", true))
             } catch (ex: IllegalArgumentException) {
@@ -751,6 +779,7 @@ class ItchNativeBridgePlugin : Plugin() {
 
     @PluginMethod
     fun embeddedBrowserUpdateBounds(call: PluginCall) {
+        val tabId = normalizeBrowserTabId(call.getString("tabId"))
         val x = call.getDouble("x") ?: 0.0
         val y = call.getDouble("y") ?: 0.0
         val width = call.getDouble("width") ?: 0.0
@@ -762,26 +791,43 @@ class ItchNativeBridgePlugin : Plugin() {
             return
         }
         currentActivity.runOnUiThread {
-            embeddedBrowser?.updateBounds(x, y, width, height, scale)
+            embeddedBrowsers[tabId]?.updateBounds(x, y, width, height, scale)
             call.resolve(JSObject().put("updated", true))
         }
     }
 
     @PluginMethod
     fun embeddedBrowserHide(call: PluginCall) {
+        val rawTabId = call.getString("tabId")?.trim()
         val currentActivity = activity
         if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
             call.resolve(JSObject().put("visible", false))
             return
         }
         currentActivity.runOnUiThread {
-            embeddedBrowser?.hide()
+            if (rawTabId.isNullOrEmpty()) {
+                for (controller in embeddedBrowsers.values) {
+                    controller.onPause()
+                    controller.hide()
+                }
+                activeBrowserTabId = null
+            } else {
+                val tabId = normalizeBrowserTabId(rawTabId)
+                embeddedBrowsers[tabId]?.let {
+                    it.onPause()
+                    it.hide()
+                }
+                if (activeBrowserTabId == tabId) {
+                    activeBrowserTabId = null
+                }
+            }
             call.resolve(JSObject().put("visible", false))
         }
     }
 
     @PluginMethod
     fun embeddedBrowserLoadUrl(call: PluginCall) {
+        val tabId = normalizeBrowserTabId(call.getString("tabId"))
         val rawUrl = call.getString("url")?.trim()
         if (ItchBrowserSecurity.validateInitialUrl(rawUrl) == null) {
             rejectTyped(
@@ -798,7 +844,7 @@ class ItchNativeBridgePlugin : Plugin() {
             return
         }
         currentActivity.runOnUiThread {
-            val loaded = getOrCreateEmbeddedBrowser()?.loadUrl(rawUrl) == true
+            val loaded = getOrCreateEmbeddedBrowser(tabId)?.loadUrl(rawUrl) == true
             if (loaded) {
                 call.resolve(JSObject().put("loaded", true))
             } else {
@@ -809,67 +855,93 @@ class ItchNativeBridgePlugin : Plugin() {
 
     @PluginMethod
     fun embeddedBrowserGoBack(call: PluginCall) {
+        val tabId = normalizeBrowserTabId(call.getString("tabId"))
         val currentActivity = activity
         if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
             call.resolve(JSObject().put("handled", false))
             return
         }
         currentActivity.runOnUiThread {
-            val handled = embeddedBrowser?.goBack() == true
+            val handled = embeddedBrowsers[tabId]?.goBack() == true
             call.resolve(JSObject().put("handled", handled))
         }
     }
 
     @PluginMethod
     fun embeddedBrowserGoForward(call: PluginCall) {
+        val tabId = normalizeBrowserTabId(call.getString("tabId"))
         val currentActivity = activity
         if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
             call.resolve(JSObject().put("handled", false))
             return
         }
         currentActivity.runOnUiThread {
-            val handled = embeddedBrowser?.goForward() == true
+            val handled = embeddedBrowsers[tabId]?.goForward() == true
             call.resolve(JSObject().put("handled", handled))
         }
     }
 
     @PluginMethod
     fun embeddedBrowserReload(call: PluginCall) {
+        val tabId = normalizeBrowserTabId(call.getString("tabId"))
         val currentActivity = activity
         if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
             call.resolve(JSObject().put("reloaded", false))
             return
         }
         currentActivity.runOnUiThread {
-            embeddedBrowser?.reload()
+            embeddedBrowsers[tabId]?.reload()
             call.resolve(JSObject().put("reloaded", true))
         }
     }
 
     @PluginMethod
     fun embeddedBrowserStop(call: PluginCall) {
+        val tabId = normalizeBrowserTabId(call.getString("tabId"))
         val currentActivity = activity
         if (currentActivity == null || currentActivity.isFinishing || currentActivity.isDestroyed) {
             call.resolve(JSObject().put("stopped", false))
             return
         }
         currentActivity.runOnUiThread {
-            embeddedBrowser?.stop()
+            embeddedBrowsers[tabId]?.stop()
             call.resolve(JSObject().put("stopped", true))
         }
     }
 
     @PluginMethod
     fun embeddedBrowserDestroy(call: PluginCall) {
+        val rawTabId = call.getString("tabId")?.trim()
         val currentActivity = activity
-        val existing = embeddedBrowser
-        embeddedBrowser = null
-        if (currentActivity == null || existing == null) {
+        if (currentActivity == null) {
+            if (rawTabId.isNullOrEmpty()) {
+                embeddedBrowsers.clear()
+                activeBrowserTabId = null
+            } else {
+                val tabId = normalizeBrowserTabId(rawTabId)
+                embeddedBrowsers.remove(tabId)
+                if (activeBrowserTabId == tabId) {
+                    activeBrowserTabId = null
+                }
+            }
             call.resolve(JSObject().put("destroyed", true))
             return
         }
         currentActivity.runOnUiThread {
-            existing.destroy()
+            if (rawTabId.isNullOrEmpty()) {
+                val all = embeddedBrowsers.values.toList()
+                embeddedBrowsers.clear()
+                activeBrowserTabId = null
+                for (controller in all) {
+                    controller.destroy()
+                }
+            } else {
+                val tabId = normalizeBrowserTabId(rawTabId)
+                embeddedBrowsers.remove(tabId)?.destroy()
+                if (activeBrowserTabId == tabId) {
+                    activeBrowserTabId = null
+                }
+            }
             call.resolve(JSObject().put("destroyed", true))
         }
     }
